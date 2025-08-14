@@ -1,0 +1,2675 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+```{r Load dataset}
+library(readxl)
+library(ggplot2)
+library(dplyr)
+library(rgdal)
+library(ggrepel)
+library(WriteXLS)
+library(lubridate)
+library(readr)
+library(broom)
+library(dplyr)
+library(tidyr)
+library(readxl)        # For reading Excel files
+library(tidygeocoder)  # For geocoding ZIP codes
+library(sf)            # For spatial data
+library(ggmap)
+library(maps)
+library(viridis)
+library(rsatscan)
+library(sp)
+library(spdep)
+library(tmap)
+library(spacetime)
+
+setwd("/Users/rgupta97/Documents/Lab_Work/ICE 2024")
+
+df_raw <- read_excel("Copy of ITMS-13646 - reviewed.xlsx",
+                     sheet = "Page3_2", skip = 9)
+
+```
+
+```{r data cleaning}
+
+#Formats datatypes
+df_raw$`Date of Diagnosis` <- ymd(df_raw$`Date of Diagnosis`)
+df_raw$`Admission Date` <- ymd(df_raw$`Admission Date`)
+df_raw$`Discharge Date` <- ymd(df_raw$`Discharge Date`)
+df_raw$Age <- as.numeric(df_raw$Age)
+df_raw$Gender <- as.character(df_raw$Gender)
+df_raw$`Citizen of Country` <- as.character(df_raw$`Citizen of Country`)
+df_raw$`ICD Group` <- as.character(df_raw$`ICD Group`)
+df_raw$`ICD Code` <- as.character(df_raw$`ICD Code`)
+df_raw$`Diagnosis Description` <- as.character(df_raw$`Diagnosis Description`)
+df_raw$`Facility at Diagnosis` <- as.character(df_raw$`Facility at Diagnosis`)
+df_raw$`Current Facility` <- as.character(df_raw$`Current Facility`)
+
+#Ensures removal of columns with NA values
+df_raw <- df_raw[!is.na(df_raw$Age),]
+
+#Working on assumption that Admission date is the day of admission into system
+df_systemInf <- df_raw[df_raw$`Date of Diagnosis` >= df_raw$`Admission Date`,]
+
+#Working on assumption that all cases were diagnosed in system and Admission date is day of hospitalization
+df_systemInf2 <- df_raw
+
+#Sets start date at 10/2013 and end date at 10/2023 (only partial data for before/after)
+#DECIDE Start Date
+df_systemInf2 <- df_systemInf2[df_systemInf2$`Date of Diagnosis` > as.Date("2013-01-01"),]
+df_systemInf2 <- df_systemInf2[df_systemInf2$`Date of Diagnosis` < as.Date("2023-11-01"),]
+
+df_systemInf2$DxMonth <- format(df_systemInf2$`Date of Diagnosis`,"%Y-%m")
+
+
+```
+
+```{r Build Df - cases by disease}
+#In this chunk we calculate the number of cases per disease (defined by ICD Group) at the aggregate and facility level and mapped over time (aggregate at month level)
+
+#Cases by month at the facility level
+df_aggCasesFac <- df_systemInf2 %>% group_by(DxMonth,`Facility at Diagnosis`,`ICD Group`) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+#Cases by month at the system level
+df_aggCasesSystem <- df_systemInf2 %>% group_by(DxMonth,`ICD Group`) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+#Total cases at the facility level
+df_totalFac <- df_systemInf2 %>% group_by(`Facility at Diagnosis`,`ICD Group`) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+#Total cases at the system level
+df_totalSystem <- df_systemInf2 %>% group_by(`ICD Group`) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+#Convert dates to date variable - using 15th as the standard date of the month
+df_aggCasesSystem$DxDate <- as.Date(paste(df_aggCasesSystem$DxMonth,"-15",sep=''))
+df_aggCasesFac$DxDate <- as.Date(paste(df_aggCasesFac$DxMonth,"-15",sep=''))
+
+```
+
+
+```{r Build ADP dataset}
+df19 <- read_excel("FY19-detentionstats.xlsx", sheet = "Facilities FY19", skip = 6)
+df20 <- read_excel("FY20-detentionStats.xlsx", sheet = "Facilities EOYFY20 ", skip = 6)
+df21 <- read_excel("FY21-detentionstats.xlsx", sheet = "Facilities FY21 YTD", skip = 6)
+df22 <- read_excel("FY22-detentionStats.xlsx", sheet = "Facilities FY22", skip = 6)
+df23 <- read_excel("FY23_detentionStats.xlsx", sheet = "Facilities EOFY23", skip = 5)
+df24 <- read_excel("FY24_detentionStats.xlsx", sheet = "Facilities EOFY24", skip = 6)
+
+df19 <- df19[,c("Name","Level A", "Level B", "Level C", "Level D")]
+df20 <- df20[,c("Name","Level A", "Level B", "Level C", "Level D")]
+df21 <- df21[,c("Name","Level A", "Level B", "Level C", "Level D")]
+df22 <- df22[,c("Name","Level A", "Level B", "Level C", "Level D")]
+df23 <- df23[,c("Name","Level A", "Level B", "Level C", "Level D")]
+df24 <- df24[,c("Name","Level A", "Level B", "Level C", "Level D")]
+
+rename <- function(df,df_raw){
+  df$Name <- replace(df$Name, df$Name == "FLORENCE SERVICE PROCESSING CENTER", "Florence SPC")
+  df$Name <- replace(df$Name, df$Name == "CENTRAL LOUISIANA ICE PROCESSING CENTER (CLIPC)",
+          "Central Louisiana ICE Processing Center")
+  df$Name <- replace(df$Name, df$Name == "ELOY FEDERAL CONTRACT FACILITY", "Eloy Federal Contract Facility Center")
+  df$Name <- replace(df$Name, df$Name == "ALEXANDRIA STAGING FACILITY", "Alexandria Staging Facility")
+  df$Name <- replace(df$Name, df$Name == "FLORENCE STAGING FACILITY", "Florence Staging Facility")
+  df$Name <- replace(df$Name, df$Name == "MONTGOMERY ICE PROCESSING CENTER", "Montgomery Processing Center")
+  df$Name <- replace(df$Name, df$Name == "EL PASO SERVICE PROCESSING CENTER", "El Paso SPC")
+  df$Name <- replace(df$Name, df$Name == "HOUSTON CONTRACT DETENTION FACILITY",
+                     "Houston Contract Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "KROME NORTH SERVICE PROCESSING CENTER", "Krome North SPC")
+  df$Name <- replace(df$Name, df$Name == "PORT ISABEL", "Port Isabel SPC")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAMILY RESIDENTIAL CENTER",
+                     "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS ICE PROCESSING CENTER", "South Texas ICE Processing Center")
+  df$Name <- replace(df$Name, df$Name == "T DON HUTTO RESIDENTIAL CENTER", "T Don Hutto Detention Center")
+  df$Name <- replace(df$Name, df$Name == "ELIZABETH CONTRACT DETENTION FACILITY",
+                     "Elizabeth Contract Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "TACOMA ICE PROCESSING CENTER (NORTHWEST DET CTR)",
+                     "NW ICE Processing Ctr")
+  df$Name <- replace(df$Name, df$Name == "CAROLINE DETENTION FACILITY", "Caroline Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "BUFFALO (BATAVIA) SERVICE PROCESSING CENTER", "Buffalo SPC")
+  df$Name <- replace(df$Name, df$Name == "ANNEX - FOLKSTON IPC", "Folkston Annex IPC")
+  df$Name <- replace(df$Name, df$Name == "BUFFALO SERVICE PROCESSING CENTER", "Buffalo SPC")
+  df$Name <- replace(df$Name, df$Name == "FOLKSTON ANNEX IPC", "Folkston Annex IPC")
+  df$Name <- replace(df$Name, df$Name == "NORTHWEST ICE PROCSESING CENTER", "NW ICE Processing Ctr")
+  df$Name <- replace(df$Name, df$Name == "PORT ISABEL SPC", "Port Isabel SPC")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAM RESIDENTIAL CENTER", "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAMILY RESIDENTIAL CENTER3", "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "T. DON HUTTO DETENTION CENTER", "T Don Hutto Detention Center")
+  df$Name <- replace(df$Name, df$Name == "T DON HUTTO DETENTION CENTER", "T Don Hutto Detention Center")
+
+  
+  
+  
+  df$Total <- df$`Level A` + df$`Level B` + df$`Level C` + df$`Level D`
+  
+  df <- df[df$Name %in% unique(df_raw$`Facility at Diagnosis`),]
+  df <- df[!is.na(df$Total),]
+  
+  return(df)
+}
+
+df19 <- rename(df19,df_raw)
+df20 <- rename(df20,df_raw)
+df21 <- rename(df21,df_raw)
+df22 <- rename(df22,df_raw)
+df23 <- rename(df23,df_raw)
+df24 <- rename(df24,df_raw)
+
+df_adp <- data.frame(Facility = c(df19$Name,df20$Name,df21$Name,df22$Name,df23$Name,df24$Name),
+                     minDate = c(rep("10-01-2018",nrow(df19)), rep("10-01-2019",nrow(df20)),
+                                 rep("10-01-2020",nrow(df21)),rep("10-01-2021",nrow(df22)),
+                                 rep("10-01-2022",nrow(df23)),rep("10-01-2023",nrow(df24))),
+                     maxDate = c(rep("09-30-2019",nrow(df19)), rep("09-30-2020",nrow(df20)),
+                                 rep("09-30-2021",nrow(df21)),rep("09-30-2022",nrow(df22)),
+                                 rep("09-30-2023",nrow(df23)),rep("09-30-2024",nrow(df24))),
+                     Year = c(rep(2019,nrow(df19)),rep(2020,nrow(df20)),rep(2021,nrow(df21)),
+                              rep(2022,nrow(df22)),rep(2023,nrow(df23)),rep(2024,nrow(df24))),
+                     ADP = c(df19$Total,df20$Total,df21$Total,df22$Total,df23$Total,df24$Total))
+
+df_adp_builder <- function(df_adpFile,year){
+  df_adpTemp <- data.frame(Facility = rep(df_adpFile$Name,12),
+             Date = sort(rep(seq(as.Date((paste(as.character(year-1),"-10-01",sep=""))),by = "month", length.out = 12),
+                        nrow(df_adpFile))),
+             ADP = rep(df_adpFile$Total,12))
+  return(df_adpTemp)
+}
+
+df_adp <- df_adp_builder(df19,2019)
+df_adp <- rbind(df_adp,df_adp_builder(df20,2020))
+df_adp <- rbind(df_adp,df_adp_builder(df21,2021))
+df_adp <- rbind(df_adp,df_adp_builder(df22,2022))
+df_adp <- rbind(df_adp,df_adp_builder(df23,2023))
+df_adp <- rbind(df_adp,df_adp_builder(df24,2024))
+
+```
+
+
+
+```{r Estimation of male ADP}
+df19 <- read_excel("FY19-detentionstats.xlsx", sheet = "Facilities FY19", skip = 6)
+df20 <- read_excel("FY20-detentionStats.xlsx", sheet = "Facilities EOYFY20 ", skip = 6)
+df21 <- read_excel("FY21-detentionstats.xlsx", sheet = "Facilities FY21 YTD", skip = 6)
+df22 <- read_excel("FY22-detentionStats.xlsx", sheet = "Facilities FY22", skip = 6)
+df23 <- read_excel("FY23_detentionStats.xlsx", sheet = "Facilities EOFY23", skip = 5)
+df24 <- read_excel("FY24_detentionStats.xlsx", sheet = "Facilities EOFY24", skip = 6)
+
+df19 <- df19[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+df20 <- df20[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+df21 <- df21[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+df22 <- df22[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+df23 <- df23[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+df24 <- df24[,c("Name","Male Crim", "Male Non-Crim", "Female Crim", "Female Non-Crim")]
+
+rename <- function(df,df_raw){
+  df$Name <- replace(df$Name, df$Name == "FLORENCE SERVICE PROCESSING CENTER", "Florence SPC")
+  df$Name <- replace(df$Name, df$Name == "CENTRAL LOUISIANA ICE PROCESSING CENTER (CLIPC)",
+          "Central Louisiana ICE Processing Center")
+  df$Name <- replace(df$Name, df$Name == "ELOY FEDERAL CONTRACT FACILITY", "Eloy Federal Contract Facility Center")
+  df$Name <- replace(df$Name, df$Name == "ALEXANDRIA STAGING FACILITY", "Alexandria Staging Facility")
+  df$Name <- replace(df$Name, df$Name == "FLORENCE STAGING FACILITY", "Florence Staging Facility")
+  df$Name <- replace(df$Name, df$Name == "MONTGOMERY ICE PROCESSING CENTER", "Montgomery Processing Center")
+  df$Name <- replace(df$Name, df$Name == "EL PASO SERVICE PROCESSING CENTER", "El Paso SPC")
+  df$Name <- replace(df$Name, df$Name == "HOUSTON CONTRACT DETENTION FACILITY",
+                     "Houston Contract Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "KROME NORTH SERVICE PROCESSING CENTER", "Krome North SPC")
+  df$Name <- replace(df$Name, df$Name == "PORT ISABEL", "Port Isabel SPC")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAMILY RESIDENTIAL CENTER",
+                     "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS ICE PROCESSING CENTER", "South Texas ICE Processing Center")
+  df$Name <- replace(df$Name, df$Name == "T DON HUTTO RESIDENTIAL CENTER", "T Don Hutto Detention Center")
+  df$Name <- replace(df$Name, df$Name == "ELIZABETH CONTRACT DETENTION FACILITY",
+                     "Elizabeth Contract Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "TACOMA ICE PROCESSING CENTER (NORTHWEST DET CTR)",
+                     "NW ICE Processing Ctr")
+  df$Name <- replace(df$Name, df$Name == "CAROLINE DETENTION FACILITY", "Caroline Detention Facility")
+  df$Name <- replace(df$Name, df$Name == "BUFFALO (BATAVIA) SERVICE PROCESSING CENTER", "Buffalo SPC")
+  df$Name <- replace(df$Name, df$Name == "ANNEX - FOLKSTON IPC", "Folkston Annex IPC")
+  df$Name <- replace(df$Name, df$Name == "BUFFALO SERVICE PROCESSING CENTER", "Buffalo SPC")
+  df$Name <- replace(df$Name, df$Name == "FOLKSTON ANNEX IPC", "Folkston Annex IPC")
+  df$Name <- replace(df$Name, df$Name == "NORTHWEST ICE PROCSESING CENTER", "NW ICE Processing Ctr")
+  df$Name <- replace(df$Name, df$Name == "PORT ISABEL SPC", "Port Isabel SPC")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAM RESIDENTIAL CENTER", "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "SOUTH TEXAS FAMILY RESIDENTIAL CENTER3", "South Texas Family Residential Center")
+  df$Name <- replace(df$Name, df$Name == "T. DON HUTTO DETENTION CENTER", "T Don Hutto Detention Center")
+  df$Name <- replace(df$Name, df$Name == "T DON HUTTO DETENTION CENTER", "T Don Hutto Detention Center")
+
+  
+  df$Total <- df$`Male Crim` + df$`Male Non-Crim`
+  
+  
+  df <- df[df$Name %in% unique(df_raw$`Facility at Diagnosis`),]
+  df <- df[!is.na(df$Total),]
+  
+  return(df)
+}
+
+df19 <- rename(df19,df_raw)
+df20 <- rename(df20,df_raw)
+df21 <- rename(df21,df_raw)
+df22 <- rename(df22,df_raw)
+df23 <- rename(df23,df_raw)
+df24 <- rename(df24,df_raw)
+
+df_adp_male <- data.frame(Facility = c(df19$Name,df20$Name,df21$Name,df22$Name,df23$Name,df24$Name),
+                     minDate = c(rep("10-01-2018",nrow(df19)), rep("10-01-2019",nrow(df20)),
+                                 rep("10-01-2020",nrow(df21)),rep("10-01-2021",nrow(df22)),
+                                 rep("10-01-2022",nrow(df23)),rep("10-01-2023",nrow(df24))),
+                     maxDate = c(rep("09-30-2019",nrow(df19)), rep("09-30-2020",nrow(df20)),
+                                 rep("09-30-2021",nrow(df21)),rep("09-30-2022",nrow(df22)),
+                                 rep("09-30-2023",nrow(df23)),rep("09-30-2024",nrow(df24))),
+                     Year = c(rep(2019,nrow(df19)),rep(2020,nrow(df20)),rep(2021,nrow(df21)),
+                              rep(2022,nrow(df22)),rep(2023,nrow(df23)),rep(2024,nrow(df24))),
+                     ADP = c(df19$Total,df20$Total,df21$Total,df22$Total,df23$Total,df24$Total))
+
+df_adp_builder <- function(df_adpFile,year){
+  df_adpTemp <- data.frame(Facility = rep(df_adpFile$Name,12),
+             Date = sort(rep(seq(as.Date((paste(as.character(year-1),"-10-01",sep=""))),by = "month", length.out = 12),
+                        nrow(df_adpFile))),
+             ADP = rep(df_adpFile$Total,12))
+  return(df_adpTemp)
+}
+
+df_adp_male <- df_adp_builder(df19,2019)
+df_adp_male <- rbind(df_adp_male,df_adp_builder(df20,2020))
+df_adp_male <- rbind(df_adp_male,df_adp_builder(df21,2021))
+df_adp_male <- rbind(df_adp_male,df_adp_builder(df22,2022))
+df_adp_male <- rbind(df_adp_male,df_adp_builder(df23,2023))
+df_adp_male <- rbind(df_adp_male,df_adp_builder(df24,2024))
+
+```
+
+
+
+```{r estimate case rate}
+df_aggCasesFac$incRate <- NA
+
+#Function can be used elsewhere too
+#Measure per 100,000 person-months.
+incRateCalc <- function(df,df_adp){
+  incRate <- NA
+  if(df$`Facility at Diagnosis` %in% df_adp$Facility){
+    if(year(df$DxDate) %in% df_adp$Year[df_adp$Facility %in% df$`Facility at Diagnosis`]){
+      adp <- df_adp$ADP[df$`Facility at Diagnosis` == df_adp$Facility & year(df$DxDate) == df_adp$Year]
+      incRate <- 100000*df$count/(30*adp)
+    }
+  }
+  return(incRate)
+}
+
+
+incRateCalc_updated <- function(df,df_adp){
+  incRate <- NA
+  if(nrow(df_adp[df$`Facility at Diagnosis` == df_adp$Facility & year(df$DxDate) == year(df_adp$Date) &
+                 month(df$DxDate) == month(df_adp$Date),]) == 1) {
+    adp <- df_adp$ADP[df$`Facility at Diagnosis` == df_adp$Facility &
+                        year(df$DxDate) == year(df_adp$Date) &
+                        month(df$DxDate) == month(df_adp$Date)]
+    incRate <- 100000*df$count/(30*adp)
+  }
+  return(incRate)
+}
+
+
+
+#No longer aware if this is used.
+for(i in 1:nrow(df_aggCasesFac)){
+  df_aggCasesFac$incRate[i] <- incRateCalc_updated(df_aggCasesFac[i,],df_adp)
+}
+
+
+```
+
+
+```{r Plot - cases}
+
+#Need to make X axis more legible - consider printing just year
+png("case count by disease over time System.png", units = "in", width = 12, height = 5, res = 450)
+plot_cases_system <- ggplot(df_aggCasesSystem, aes(x = DxDate, y = count, group = `ICD Group`)) +
+  geom_point(aes(color = `ICD Group`, shape = `ICD Group`), size = 2) +
+  geom_line(aes(color = `ICD Group`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 300, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_cases_system
+dev.off()
+
+png("case count by disease over time System Facet.png", units = "in", width = 12, height = 5, res = 450)
+plot_cases_system_facet <- ggplot(df_aggCasesSystem, aes(x = DxDate, y = count)) +
+  geom_point(size = 1) +
+  geom_line(size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 300, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`ICD Group`, ncol = 3)
+plot_cases_system_facet
+dev.off()
+
+png("case count by disease over time Facility.png", units = "in", width = 20, height = 10, res = 450)
+plot_cases_fac <- ggplot(df_aggCasesFac, aes(x = DxDate, y = count, group = `ICD Group`)) +
+  geom_point(aes(color = `ICD Group`, shape = `ICD Group`), size = 1) +
+  geom_line(aes(color = `ICD Group`), size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 150, by = 30),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`Facility at Diagnosis`, ncol = 5)
+plot_cases_fac
+dev.off()
+
+
+```
+
+```{r simple statistics}
+
+#Average age of infection by disease and facility
+age_system <- aggregate(df_systemInf2$Age, list(df_systemInf2$`ICD Group`), FUN=mean)
+age_system_gender <- aggregate(df_systemInf2$Age, list(df_systemInf2$`ICD Group`,df_systemInf2$Gender), FUN=mean)
+
+#Average and standard deviation of number of cases of each disease per facility
+summary_Facility <- aggregate(df_totalFac, list(df_totalFac$`ICD Group`), FUN=summary)
+summary_Facility$count.sd <- aggregate(df_totalFac, list(df_totalFac$`ICD Group`), FUN=sd)$count
+
+#### Adding gender stratification
+summary_FacilityGender <- aggregate(df_systemInf2, list(df_systemInf2$`ICD Group`,
+                                                        df_systemInf2$Gender), FUN=summary)
+summary_FacilityGender$count.sd <- aggregate(df_systemInf2, list(df_systemInf2$`ICD Group`,
+                                                                 df_systemInf2$Gender), FUN=sd)$count
+
+#Total number of facilities with each disease
+disease <- c()
+for(i in 1:length(unique(df_totalFac$`ICD Group`))){
+  disease <- c(disease,rep(unique(df_totalFac$`ICD Group`)[i],length(unique(df_totalFac$`Facility at Diagnosis`))))
+}
+allFacDisease <- data.frame(facility = rep(unique(df_totalFac$`Facility at Diagnosis`),8),
+                                disease = disease)
+
+allFacDisease$casePresent <- paste(allFacDisease$facility,",",allFacDisease$disease) %in% 
+  paste(df_totalFac$`Facility at Diagnosis`,",",df_totalFac$`ICD Group`)
+
+#Count of number of facilities that reported a case at all by disease
+facilitiesPerDisease <- aggregate(allFacDisease$casePresent, list(allFacDisease$disease), FUN=sum)
+
+```
+
+```{r Geospatial}
+
+
+```
+
+```{r intake versus in-facility}
+#Explore whether case was diagnosed at time of intake (within 72 hrs of admission date) or while in system.
+#Assuming that admission day was day of admission to ICE system and not hospitalization
+
+df_systemInf2$facilityCase <- df_systemInf2$`Date of Diagnosis` > df_systemInf2$`Admission Date` + 3
+
+#Breakdown of cases by disease, intake/incident, and facility
+df_intakeFac_facilityLevel <- as.data.frame(table(df_systemInf2$facilityCase,df_systemInf2$`Facility at Diagnosis`,df_systemInf2$`ICD Group`))
+
+#Breakdown of cases by disease and intake/incident at system-level
+df_intakeFac_SystemLevel <- as.data.frame(table(df_systemInf2$facilityCase,df_systemInf2$`ICD Group`))
+```
+
+```{r Tb sub-analysis}
+df_tb <- df_systemInf2[df_systemInf2$`ICD Group` == "TB",]
+
+#Categories include: Confirmed Active Pulm Tb, Unconfirmed Active Pulm Tb, Confirmed Active non-Pulm Tb, Unconfirmed Active non-Pulm Tb, Latent Tb and other
+
+df_tb$TbType <- "Active Pulm Tb"
+df_tb$TbType[df_tb$`ICD Code` %in% c("Z11.7","Z22.7")] <- "Latent Tb"
+df_tb$TbType[df_tb$`ICD Code` %in% c("018.00","018.06","010.00","010.80","010.83","012.80","015.00",
+                                     "A15.4","A15.5","A15.6","A17.1","A18.01","A18.02","A18.03","A18.12",
+                                     "A18.2","A18.50","A18.83","A18.89","A19.0","A19.2","A19.9","B90.2",
+                                     "B90.9","098.011")] <- "Active Extra-Pulm Tb"
+df_tb$TbType[df_tb$`ICD Code` %in% c("00.13")] <- "Non-specific Tb"
+
+#Remove cases of non-specific Tb
+df_tb <- df_tb[df_tb$TbType != "Non-specific Tb",]
+
+#Filter for cases starting in 2019
+df_tb <- df_tb[df_tb$DxMonth > "2018-12",]
+
+#Cases by month at the facility level
+casesAggFac_Tb <- function(df, df_raw){
+  df_aggFac <- df %>% group_by(DxMonth,`Facility at Diagnosis`,TbType) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggFac$DxDate <- as.Date(paste(df_aggFac$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2019-01-15"), length=58, by="1 month")
+  
+  allFac <- unique(df_raw$`Facility at Diagnosis`)
+  
+  allType <- unique(df$TbType)
+  
+  df_aggFac$incRate <- NA
+
+  for(i in 1:nrow(df_aggFac)){ df_aggFac$incRate[i] <- incRateCalc(df_aggFac[i,],df_adp) }
+    
+  
+  df_allMonths_fac <- data.frame(DxDate = rep(allMonths,length(allFac)*length(allType)),
+                                 DxMonth = rep(format(allMonths,"%Y-%m"),length(allFac)*length(allType)),
+                                 `Facility at Diagnosis`=rep(sort(rep(allFac,length(allMonths))),length(allType)),
+                                 TbType = sort(rep(allType,length(allMonths)*length(allFac))))
+  
+  colnames(df_allMonths_fac) <- c("DxDate", "DxMonth","Facility at Diagnosis","TbType")
+  
+  
+  df_aggFac <- merge(df_aggFac, df_allMonths_fac,
+                     by = c("DxDate","DxMonth","Facility at Diagnosis","TbType"), all = T)
+  
+
+  df_aggFac$count <- replace(df_aggFac$count, is.na(df_aggFac$count),0)
+  df_aggFac$incRate <- replace(df_aggFac$incRate, is.na(df_aggFac$incRate),0)
+  df_aggFac$incRate[df_aggFac$DxDate < as.Date("2019-01-01")] <- NA
+  
+  return(df_aggFac)
+}
+
+#Cases by month at the system level
+casesAggSystem_Tb <- function(df){
+  df_aggSystem <- df %>% group_by(DxMonth,TbType) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggSystem$DxDate <- as.Date(paste(df_aggSystem$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2019-01-15"), length=58, by="1 month")
+  allType <- unique(df$TbType)
+    
+  df_allMonths_system <- data.frame(DxDate = rep(allMonths,length(allType)),
+                                    DxMonth = rep(format(allMonths,"%Y-%m"),length(allType)),
+                                    TbType = sort(rep(allType,length(allMonths))))
+  
+  df_aggSystem <- merge(df_aggSystem, df_allMonths_system, by = c("DxDate","DxMonth","TbType"), all = T)
+  df_aggSystem$count <- replace(df_aggSystem$count, is.na(df_aggSystem$count),0)
+  
+  return(df_aggSystem)
+  
+}
+
+df_TbAggFac <- casesAggFac_Tb(df_tb,df_raw)
+df_TbAggSys <- casesAggSystem_Tb(df_tb)
+
+#3 Month sliding averages
+sliding_average_3mo_Sys <- function(df){
+  slideAvg <- c()
+  df_slideAvg_sys <- data.frame(DxDate = c(), DxMonth = c(), TbType = c(), slideAvg = c())
+  
+  df_all <- df #saves all data
+  for(t in 1:length(unique(df_all$TbType))){
+    df <- df_all[df_all$TbType == unique(df_all$TbType)[t],]
+    TbType <- unique(df_all$TbType)[t]
+    for(i in 2:(nrow(df) - 1)){
+      slideAvg[i-1] <- mean(df$count[(i-1):(i+1)])
+    }
+    
+    df_slideAvg_sys <- rbind(df_slideAvg_sys,
+                             data.frame(DxDate = df$DxDate[2:(nrow(df) - 1)],
+                                  DxMonth = df$DxMonth[2:(nrow(df) - 1)],
+                                  TbType = rep(TbType,length(slideAvg)),
+                                  slideAvg))
+    
+  }
+  
+  return(df_slideAvg_sys)
+}
+
+sliding_average_3mo_Fac <- function(df){
+  DxDate <- c()
+  DxMonth <- c()
+  slideAvg_count <- c()
+  slideAvg_incRate <- c()
+  fac <- c()
+  TbType <- c()
+  for(t in 1:length(unique(df$TbType))){
+    df_type <- df[df$TbType == unique(df$TbType)[t],]
+    for(f in 1:length(unique(df$`Facility at Diagnosis`))){
+      df_fac <- df_type[df_type$`Facility at Diagnosis` == unique(df_type$`Facility at Diagnosis`)[f],]
+      for(i in 2:(nrow(df_fac) - 1)){
+        DxDate <- append(DxDate,df_fac$DxDate[i])
+        DxMonth <- append(DxMonth,df_fac$DxMonth[i])
+        fac <- append(fac,df_fac$`Facility at Diagnosis`[f])
+        TbType <- append(TbType,unique(df_fac$TbType))
+        slideAvg_count <- append(slideAvg_count,mean(df_fac$count[(i-1):(i+1)]))
+        slideAvg_incRate <- append(slideAvg_incRate,mean(df_fac$incRate[(i-1):(i+1)]))
+      }
+    }
+  }
+  df_slideAvg_fac <- data.frame(DxDate = DxDate,DxMonth = DxMonth, fac,TbType,
+                                slideAvg_count,slideAvg_incRate)
+  colnames(df_slideAvg_fac) <- c("DxDate","DxMonth","Facility at Diagnosis",
+                                 "TbType","slideAvg_count","slideAvg_incRate")
+  
+  return(df_slideAvg_fac)
+}
+
+df_Tb_3mo_Sys <- sliding_average_3mo_Sys(df_TbAggSys)
+df_Tb_3mo_Fac <- sliding_average_3mo_Fac(df_TbAggFac)
+
+
+#Aggregate Types into one.
+df_TbAggSys_overall <- df_TbAggSys %>% group_by(DxMonth) %>% summarize(count = sum(count)) 
+df_TbAggSys_overall$DxDate <- as.Date(paste(df_TbAggSys_overall$DxMonth,"-15",sep=''))
+
+df_TbAggFac_overall <- df_TbAggFac %>% group_by(DxMonth,`Facility at Diagnosis`) %>% summarize(count = sum(count)) 
+df_TbAggFac_overall$DxDate <- as.Date(paste(df_TbAggFac_overall$DxMonth,"-15",sep=''))
+
+#Need to re-calculate incRate for overall Tb cases
+for(i in 1:nrow(df_TbAggFac_overall)){
+  df_TbAggFac_overall$incRate[i] <- incRateCalc(df_TbAggFac_overall[i,],df_adp)
+}
+
+#3 month rolling average of overall case rate of Tb by facility
+df_Tb_3mo_FacOverall <- df_TbAggFac_overall
+df_Tb_3mo_FacOverall$TbType <- "Overall"
+df_Tb_3mo_FacOverall <- sliding_average_3mo_Fac(df_Tb_3mo_FacOverall)
+
+##Seasonal variation analysis
+seasonalAnalysis_tb <- function(df){
+  month <- c()
+  year <- c()
+  mean_incRate <- c()
+  sd_incRate <- c()
+  mean_incCase <- c()
+  sd_incCase <- c()
+  for(i in 1:length(unique(df$DxDate))){
+    df_temp <- df[df$DxDate == unique(df$DxDate)[i],]
+    month <- append(month,month(df_temp$DxDate[1]))
+    year <- append(year,year(df_temp$DxDate[1]))
+    mean_incRate <- append(mean_incRate,mean(df_temp$incRate, na.rm = T))
+    sd_incRate <- append(sd_incRate,sd(df_temp$incRate, na.rm = T))
+    mean_incCase <- append(mean_incCase,mean(df_temp$count, na.rm = T))
+    sd_incCase <- append(sd_incCase,sd(df_temp$count, na.rm = T))
+  }
+  
+  df_seasonal <- data.frame(month,year,mean_incRate,sd_incRate,mean_incCase,sd_incCase)
+  df_seasonal$year_label <- as.character(df_seasonal$year)
+  df_seasonal$month_label <- month.abb[df_seasonal$month]
+  
+  return(df_seasonal)
+}
+df_Tb_seasonal_Fac <- seasonalAnalysis_tb(df_TbAggFac_overall)
+df_Tb_seasonal_Fac <- df_Tb_seasonal_Fac %>% arrange(month,year)
+
+### Assess smoothness of testing (coefficient of variance)
+
+CoV <- function(df){
+  df_CoV <- df %>% group_by(`Facility at Diagnosis`) %>%
+  summarise(mean_rate = mean(incRate, na.rm = TRUE),
+            sd_rate = sd(incRate, na.rm = TRUE),
+            cv = sd_rate / mean_rate,
+            zero_count = sum(incRate == 0, na.rm = TRUE),
+            total = n(),
+            prop_zeros = 100*zero_count / total) %>% ungroup()
+  return(df_CoV)
+}
+df_CoV_overall <- CoV(df_TbAggFac_overall)
+df_CoV_activePulm <- CoV(df_TbAggFac[df_TbAggFac$TbType == "Active Pulm Tb",])
+df_CoV_latent <- CoV(df_TbAggFac[df_TbAggFac$TbType == "Latent Tb",])
+df_CoV_activeExtraPulm <- CoV(df_TbAggFac[df_TbAggFac$TbType == "Active Extra-Pulm Tb",])
+
+
+
+###Seasonal variation
+aov_Tb <- aov(incRate ~ as.character(month(DxDate)), df_TbAggFac_overall[df_TbAggFac_overall$DxDate > "2018-12-31",])
+summary(aov_Tb)
+TukeyHSD(aov_Tb, conf.level = 0.95)
+
+###Outbreak analysis
+df_Tb_3mo_Fac_Fig <- rbind(df_Tb_3mo_FacOverall,df_Tb_3mo_Fac)
+df_avg <- df_Tb_3mo_Fac_Fig %>% group_by(DxDate, TbType) %>%
+  summarize(mean_value = mean(slideAvg_incRate, na.rm=T),.groups = 'drop')
+
+df_Tb_3mo_Fac_Fig$include_figures <- !df_Tb_3mo_Fac_Fig$`Facility at Diagnosis` %in%
+    c("Varick Street SPC","New York City Hold Room")
+
+
+###PLOT
+
+png(paste("3-month average count of Tuberculosis System.png",sep=""),units = "in",
+    width = 12,height = 5,res = 450)
+plot_system <- ggplot(df_Tb_3mo_Sys, aes(x = DxDate, y = slideAvg, group = TbType)) +
+  geom_point(aes(color = TbType, shape = TbType), size = 2) +
+  geom_line(aes(color = TbType), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average case count (N)",
+       shape = "Clinical Presentation", color = "Clinical Presentation") +
+  scale_y_continuous(breaks = round(seq(0, 100, by = 10),1)) +
+  ylim(0,80) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_system
+dev.off()
+
+png(paste("Three month sliding avg of count of ",disease," Facility Overall.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_Tb_3mo_FacOverall,aes(x = DxDate, y = count, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 55, by = 5),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_system
+dev.off()
+
+png(paste("Three month sliding avg of count of ",disease," Facility subType.png",sep=""),units = "in",
+    width = 12,height = 7, res = 450)
+plot_system <- ggplot(df_Tb_3mo_Fac_Fig,aes(x = DxDate, y = slideAvg_count, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 20, by = 5),1)) +
+  ylim(c(0,20)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~TbType, ncol = 2)
+plot_system
+dev.off()
+
+png(paste("Three month sliding avg of case rate of Tuberculosis facility subType.png",sep=""),units = "in",
+    width = 12,height = 7, res = 450)
+plot_system <- ggplot(df_Tb_3mo_Fac_Fig[df_Tb_3mo_Fac_Fig$DxDate > "2018-12-31" &
+                                          df_Tb_3mo_Fac_Fig$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average case rate (per 100,000 person-months)") +
+  scale_y_continuous(breaks = round(seq(0, 500, by = 50),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~TbType, ncol = 2)
+plot_system
+dev.off()
+
+png(paste("3 month avg of case rate of Tuberculosis over time Facility log scale subType.png",sep=""),
+    units = "in",width = 12,height = 7,res = 450)
+plot_system <- ggplot(df_Tb_3mo_Fac_Fig[df_Tb_3mo_Fac_Fig$DxDate > "2018-12-31" &
+                                          df_Tb_3mo_Fac_Fig$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = "3-month avg case rate (per 100,000 person-months)") +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~TbType, ncol = 2)
+plot_system
+dev.off()
+
+
+png(paste("Coefficient of Variance Tb by Subtype.png",sep=""),
+    units = "in",width = 12,height = 7,res = 450)
+df_CoV_plot <- rbind(df_CoV_overall,df_CoV_activePulm,df_CoV_latent,df_CoV_activeExtraPulm)
+df_CoV_plot$disease <- c(rep("Overall cases",20),rep("Active Pulmonary Tb",20),rep("Latent Tb",20),rep("Active Extra-Pulm Tb",20))
+ggplot(df_CoV_plot, aes(x = disease, y = cv)) +
+  geom_boxplot() +
+  theme_bw() +
+  scale_y_continuous(limits = c(0,10)) +
+  labs(x = "Clinical presentation", y = "Coefficient of variance") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+dev.off()
+
+#### OLD FIGURES ####
+
+png(paste("Seasonal analysis of incidence rate of Tuberculosis Facility.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_Tb_seasonal_Fac[df_Tb_seasonal_Fac$year > 2018,],
+                      aes(x = reorder(month_label,month), y = mean_incRate, fill = year_label)) +
+  geom_bar(position=position_dodge(), stat="identity", width = 0.9) +
+  geom_errorbar(aes(ymin = max(mean_incRate-sd_incRate), ymax=mean_incRate+sd_incRate),
+                position = position_dodge(width = 0.9), width =0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Case rate (per 100,000 p-d)", fill = "Year") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_system
+dev.off()
+
+
+png("case count by Tb type over time System.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_aggTbSystem, aes(x = DxDate, y = count, group = TbType)) +
+  geom_point(aes(color = TbType, shape = TbType), size = 2) +
+  geom_line(aes(color = TbType), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 300, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_tb_system
+dev.off()
+
+png("case count by Tb type over time System log scale.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_aggTbSystem, aes(x = DxDate, y = count, group = TbType)) +
+  geom_point(aes(color = TbType, shape = TbType), size = 2) +
+  geom_line(aes(color = TbType), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_log10() +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_tb_system
+dev.off()
+
+png("case count by Tb type over time Facility.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggTbFac, aes(x = DxDate, y = count, group = TbType)) +
+  geom_point(aes(color = TbType, shape = TbType), size = 1) +
+  geom_line(aes(color = TbType), size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 150, by = 30),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`Facility at Diagnosis`, ncol = 5)
+plot_casesTb_fac
+dev.off()
+
+
+df_facTbOverall <- df_aggCasesFac[df_aggCasesFac$`ICD Group` == "TB",]
+df_facTbOverall <- df_facTbOverall[!is.na(df_facTbOverall$incRate),]
+df_facTbOverall$PopEstimate <- 100000*df_facTbOverall$count/(30*df_facTbOverall$incRate)
+
+png("Case rate of Tb overall over time Facility.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_facTbOverall,aes(x = DxDate, y = incRate, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_y_continuous(breaks = round(seq(0, 1500, by = 100),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_tb_system
+dev.off()
+
+mean_data <- data.frame(DxDate = unique(df_facTbOverall$DxDate),
+                        incRate = 100000*aggregate(count ~ DxDate, df_facTbOverall, FUN=sum)$count/
+                          (30*aggregate(PopEstimate ~ DxDate, df_facTbOverall, FUN=sum)$PopEstimate))
+png("Case rate of Tb overall over time Facility log scale.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_facTbOverall,aes(x = DxDate, y = incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = mean_data, aes(x = DxDate, y = incRate), color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_tb_system
+dev.off()
+
+
+mean_data <- df_aggTbFac[!is.na(df_aggTbFac$incRate),] %>% group_by(DxDate, TbType) %>% summarize(MeanValue = mean(incRate))
+png("case rate by Tb type over time Facility log scale.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggTbFac[!is.na(df_aggTbFac$incRate),],
+                           aes(x = DxDate, y = incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 1) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.4) +
+  geom_smooth(data = mean_data, aes(x = DxDate, y = MeanValue), color = "black", size = 1) +
+  theme_bw() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_y_log10() +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~TbType, ncol = 2)
+plot_casesTb_fac
+dev.off()
+
+
+
+###Descriptive Analysis:
+
+#Breakdown of tb cases by type across system
+table(df_tb$TbType)
+100*as.data.frame(table(df_tb$TbType))$Freq/(sum(as.data.frame(table(df_tb$TbType))$Freq))
+
+#Breakdown of Tb cases by type and incident/prevalent case across system
+table(df_tb$TbType,df_tb$facilityCase)
+
+#Breakdown of Tb cases by type and facility
+table(df_tb$TbType,df_tb$`Facility at Diagnosis`)
+
+#Breakdown of Tb cases by type and country of origin
+table(df_tb$TbType,df_tb$`Citizen of Country`)
+
+#Breakdown of Tb cases by type and gender across system
+#Interestingly the distribution of cases by type between genders is very similar. There are ~7x more cases amongst men than women
+table(df_tb$TbType,df_tb$Gender)
+
+#Average age of diagnosis
+aggregate(df_tb$Age, list(df_tb$TbType), FUN=mean)
+
+#Number of cases by country of origin, system and facility level
+table(df_tb$`Citizen of Country`)
+table(df_tb$`Citizen of Country`,df_tb$`Facility at Diagnosis`)
+
+
+```
+
+```{r Influenza sub-analysis}
+#Breakdown influenza cases to see what percent progressed to PNA or came with GI issues.
+
+df_flu <- df_systemInf2[df_systemInf2$`ICD Group` == "Influenza",]
+
+df_flu$PNA <- df_flu$`ICD Code` %in% c("J09.X1","J09.X3","J10.2")
+
+#Cases by month at the facility level
+df_aggFluFac <- df_flu %>% group_by(DxMonth,`Facility at Diagnosis`) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+#Cases by month at the system level
+df_aggFluSystem <- df_flu %>% group_by(DxMonth) %>%
+  summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+
+df_aggFluSystem$DxDate <- as.Date(paste(df_aggFluSystem$DxMonth,"-15",sep=''))
+df_aggFluFac$DxDate <- as.Date(paste(df_aggFluFac$DxMonth,"-15",sep=''))
+
+
+png("case count of Flu over time System.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_aggFluSystem, aes(x = DxDate, y = count)) +
+  geom_point(size = 2) +
+  geom_line(size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 300, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_tb_system
+dev.off()
+
+png("case count of Flu over time Facility.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggFluFac, aes(x = DxDate, y = count)) +
+  geom_point(size = 1) +
+  geom_line(size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 150, by = 30),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`Facility at Diagnosis`, ncol = 5)
+plot_casesTb_fac
+dev.off()
+
+#Outbreak analysis
+df_aggFluFac$outbreak <- df_aggFluFac$count >= 3
+
+
+#Number of outbreak months per facility, number of distinct outbreaks per facility, duration of each outbreak and mean duration of outbreak by facility
+allMonths <- seq(as.Date("2013-11-15"), length=120, by="1 month")
+df_fluOutbreaks <- data.frame(facility = c(), outbreaks = c())
+
+for(fac in 1:length(unique(df_aggFluFac$`Facility at Diagnosis`))){
+  df_temp <- df_aggFluFac[df_aggFluFac$`Facility at Diagnosis` == unique(df_aggFluFac$`Facility at Diagnosis`)[fac],]
+  
+  facility <- unique(df_aggFluFac$`Facility at Diagnosis`)[fac]
+  missingMonths <- allMonths[!allMonths %in% df_temp$DxDate]
+  missingMonths_df <- data.frame(DxMonth = rep(NA,length(missingMonths)),
+                          `Facility at Diagnosis` = rep(facility,length(missingMonths)),
+                          count = rep(0,length(missingMonths)),
+                          DxDate = missingMonths,
+                          outbreak = rep(FALSE,length(missingMonths)))
+  colnames(missingMonths_df) <- colnames(df_temp)
+  
+  df_temp <- rbind(df_temp,missingMonths_df)
+  df_temp <- df_temp %>% arrange(DxDate)
+  
+  outbreaksDurations <- diff(c(0,which(!df_temp$outbreak))) - 1
+  outbreaksDurations <- outbreaksDurations[outbreaksDurations > 0]
+  
+  if(length(outbreaksDurations) > 0){
+    df_fluOutbreaks <- rbind(df_fluOutbreaks,
+                           data.frame(facility = facility, outbreaks = outbreaksDurations))
+  }
+}
+
+#df_fluOutbreaks: Breakdown of duration of each distinct outbreak in each facility
+
+#Count of outbreaks by facility
+table(df_fluOutbreaks$facility)
+
+#Total number of outbreak months per facility
+aggregate(df_fluOutbreaks$outbreaks,list(df_fluOutbreaks$facility),FUN=sum)
+
+#Mean duration of outbreak per facility
+aggregate(df_fluOutbreaks$outbreaks,list(df_fluOutbreaks$facility),FUN=mean)
+
+#Max duration of outbreak per facility
+aggregate(df_fluOutbreaks$outbreaks,list(df_fluOutbreaks$facility),FUN=max)
+
+```
+
+```{r HIV sub-analysis}
+df_hiv <- df_systemInf2[df_systemInf2$`ICD Group` == "HIV",]
+
+df_hiv$Asx <- "Symptomatic"
+df_hiv$Asx <- replace(df_hiv$Asx,df_hiv$`ICD Code` %in% c("V08","Z21"),"Asymptomatic")
+
+#Filter for cases starting in 2019
+df_hiv <- df_hiv[df_hiv$DxMonth > "2018-12",]
+
+#Cases by month at the facility level
+casesAggFac_HIV <- function(df, df_raw){
+  df_aggFac <- df %>% group_by(DxMonth,`Facility at Diagnosis`,Asx) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggFac$DxDate <- as.Date(paste(df_aggFac$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2019-01-15"), length=58, by="1 month")
+  
+  allFac <- unique(df_raw$`Facility at Diagnosis`)
+  
+  allType <- unique(df$Asx)
+  
+  df_aggFac$incRate <- NA
+
+  for(i in 1:nrow(df_aggFac)){ df_aggFac$incRate[i] <- incRateCalc(df_aggFac[i,],df_adp) }
+    
+  
+  df_allMonths_fac <- data.frame(DxDate = rep(allMonths,length(allFac)*length(allType)),
+                                 DxMonth = rep(format(allMonths,"%Y-%m"),length(allFac)*length(allType)),
+                                 `Facility at Diagnosis`=rep(sort(rep(allFac,length(allMonths))),length(allType)),
+                                 Asx = sort(rep(allType,length(allMonths)*length(allFac))))
+  
+  colnames(df_allMonths_fac) <- c("DxDate", "DxMonth","Facility at Diagnosis","Asx")
+  
+  
+  df_aggFac <- merge(df_aggFac, df_allMonths_fac,
+                     by = c("DxDate","DxMonth","Facility at Diagnosis","Asx"), all = T)
+  
+
+  df_aggFac$count <- replace(df_aggFac$count, is.na(df_aggFac$count),0)
+  df_aggFac$incRate <- replace(df_aggFac$incRate, is.na(df_aggFac$incRate),0)
+  df_aggFac$incRate[df_aggFac$DxDate < as.Date("2019-01-01")] <- NA
+  
+  return(df_aggFac)
+}
+
+#Cases by month at the system level
+casesAggSystem_HIV <- function(df){
+  df_aggSystem <- df %>% group_by(DxMonth,Asx) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggSystem$DxDate <- as.Date(paste(df_aggSystem$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2019-01-15"), length=58, by="1 month")
+  allType <- unique(df$Asx)
+    
+  df_allMonths_system <- data.frame(DxDate = rep(allMonths,length(allType)),
+                                    DxMonth = rep(format(allMonths,"%Y-%m"),length(allType)),
+                                    Asx = sort(rep(allType,length(allMonths))))
+  
+  df_aggSystem <- merge(df_aggSystem, df_allMonths_system, by = c("DxDate","DxMonth","Asx"), all = T)
+  df_aggSystem$count <- replace(df_aggSystem$count, is.na(df_aggSystem$count),0)
+  
+  return(df_aggSystem)
+  
+}
+
+df_HIVAggFac <- casesAggFac_HIV(df_hiv,df_raw)
+df_HIVAggSys <- casesAggSystem_HIV(df_hiv)
+
+#3 Month sliding averages
+sliding_average_3mo_Sys <- function(df){
+  slideAvg <- c()
+  df_slideAvg_sys <- data.frame(DxDate = c(), DxMonth = c(), Asx = c(), slideAvg = c())
+  
+  df_all <- df #saves all data
+  for(t in 1:length(unique(df_all$Asx))){
+    df <- df_all[df_all$Asx == unique(df_all$Asx)[t],]
+    Asx <- unique(df_all$Asx)[t]
+    for(i in 2:(nrow(df) - 1)){
+      slideAvg[i-1] <- mean(df$count[(i-1):(i+1)])
+    }
+    
+    df_slideAvg_sys <- rbind(df_slideAvg_sys,
+                             data.frame(DxDate = df$DxDate[2:(nrow(df) - 1)],
+                                  DxMonth = df$DxMonth[2:(nrow(df) - 1)],
+                                  Asx = rep(Asx,length(slideAvg)),
+                                  slideAvg))
+    
+  }
+  
+  return(df_slideAvg_sys)
+}
+
+sliding_average_3mo_Fac <- function(df){
+  DxDate <- c()
+  DxMonth <- c()
+  slideAvg_count <- c()
+  slideAvg_incRate <- c()
+  fac <- c()
+  Asx <- c()
+  for(t in 1:length(unique(df$Asx))){
+    df_type <- df[df$Asx == unique(df$Asx)[t],]
+    for(f in 1:length(unique(df$`Facility at Diagnosis`))){
+      df_fac <- df_type[df_type$`Facility at Diagnosis` == unique(df_type$`Facility at Diagnosis`)[f],]
+      for(i in 2:(nrow(df_fac) - 1)){
+        DxDate <- append(DxDate,df_fac$DxDate[i])
+        DxMonth <- append(DxMonth,df_fac$DxMonth[i])
+        fac <- append(fac,df_fac$`Facility at Diagnosis`[f])
+        Asx <- append(Asx,unique(df_fac$Asx))
+        slideAvg_count <- append(slideAvg_count,mean(df_fac$count[(i-1):(i+1)]))
+        slideAvg_incRate <- append(slideAvg_incRate,mean(df_fac$incRate[(i-1):(i+1)]))
+      }
+    }
+  }
+  df_slideAvg_fac <- data.frame(DxDate = DxDate,DxMonth = DxMonth, fac,Asx,
+                                slideAvg_count,slideAvg_incRate)
+  colnames(df_slideAvg_fac) <- c("DxDate","DxMonth","Facility at Diagnosis",
+                                 "Asx","slideAvg_count","slideAvg_incRate")
+  
+  return(df_slideAvg_fac)
+}
+
+df_HIV_3mo_Sys <- sliding_average_3mo_Sys(df_HIVAggSys)
+df_HIV_3mo_Fac <- sliding_average_3mo_Fac(df_HIVAggFac)
+
+
+#Aggregate Types into one.
+df_HIVAggSys_overall <- df_HIVAggSys %>% group_by(DxMonth) %>% summarize(count = sum(count)) 
+df_HIVAggSys_overall$DxDate <- as.Date(paste(df_HIVAggSys_overall$DxMonth,"-15",sep=''))
+
+df_HIVAggFac_overall <- df_HIVAggFac %>%
+  group_by(DxMonth,`Facility at Diagnosis`) %>%
+  summarize(count = sum(count))
+
+df_HIVAggFac_overall$DxDate <- as.Date(paste(df_HIVAggFac_overall$DxMonth,"-15",sep=''))
+
+#Need to re-calculate incRate for overall Tb cases
+for(i in 1:nrow(df_HIVAggFac_overall)){
+  df_HIVAggFac_overall$incRate[i] <- incRateCalc(df_HIVAggFac_overall[i,],df_adp)
+}
+
+
+#3 month rolling average of overall case rate of HIV by facility
+df_HIV_3mo_FacOverall <- df_HIVAggFac_overall
+df_HIV_3mo_FacOverall$Asx <- "Overall"
+df_HIV_3mo_FacOverall <- sliding_average_3mo_Fac(df_HIV_3mo_FacOverall)
+
+CoV <- function(df){
+  df_CoV <- df %>% group_by(`Facility at Diagnosis`) %>%
+  summarise(mean_rate = mean(incRate, na.rm = TRUE),
+            sd_rate = sd(incRate, na.rm = TRUE),
+            cv = sd_rate / mean_rate,
+            zero_count = sum(incRate == 0, na.rm = TRUE),
+            total = n(),
+            prop_zeros = 100*zero_count / total) %>% ungroup()
+  return(df_CoV)
+}
+df_CoV_overall <- CoV(df_HIVAggFac_overall)
+df_CoV_symptomatic <- CoV(df_HIVAggFac[df_HIVAggFac$Asx == "Symptomatic",])
+df_CoV_asymptomatic <- CoV(df_HIVAggFac[df_HIVAggFac$Asx == "Asymptomatic",])
+
+
+df_HIV_3mo_Fac_Fig <- rbind(df_HIV_3mo_FacOverall,df_HIV_3mo_Fac)
+
+df_avg <- df_HIV_3mo_Fac_Fig %>% group_by(DxDate, Asx) %>%
+  summarize(mean_value = mean(slideAvg_incRate, na.rm=T),.groups = 'drop')
+
+df_HIV_3mo_Fac_Fig$include_figures <- !df_HIV_3mo_Fac_Fig$`Facility at Diagnosis` %in%
+    c("Varick Street SPC","New York City Hold Room")
+
+
+##Seasonal variation analysis
+seasonalAnalysis_HIV <- function(df){
+  month <- c()
+  year <- c()
+  mean_incRate <- c()
+  sd_incRate <- c()
+  mean_incCase <- c()
+  sd_incCase <- c()
+  for(i in 1:length(unique(df$DxDate))){
+    df_temp <- df[df$DxDate == unique(df$DxDate)[i],]
+    month <- append(month,month(df_temp$DxDate[1]))
+    year <- append(year,year(df_temp$DxDate[1]))
+    mean_incRate <- append(mean_incRate,mean(df_temp$incRate, na.rm = T))
+    sd_incRate <- append(sd_incRate,sd(df_temp$incRate, na.rm = T))
+    mean_incCase <- append(mean_incCase,mean(df_temp$count, na.rm = T))
+    sd_incCase <- append(sd_incCase,sd(df_temp$count, na.rm = T))
+  }
+  
+  df_seasonal <- data.frame(month,year,mean_incRate,sd_incRate,mean_incCase,sd_incCase)
+  df_seasonal$year_label <- as.character(df_seasonal$year)
+  df_seasonal$month_label <- month.abb[df_seasonal$month]
+  
+  return(df_seasonal)
+}
+df_HIV_seasonal_Fac <- seasonalAnalysis_HIV(df_HIVAggFac_overall)
+df_HIV_seasonal_Fac <- df_HIV_seasonal_Fac %>% arrange(month,year)
+
+aov_HIV <- aov(incRate ~ as.character(month(DxDate)), df_HIVAggFac_overall[df_HIVAggFac_overall$DxDate > "2018-12-31",])
+summary(aov_HIV)
+TukeyHSD(aov_HIV, conf.level = 0.95)
+
+
+png(paste("3-month average count of HIV System.png",sep=""),units = "in",
+    width = 12,height = 5,res = 450)
+plot_system <- ggplot(df_HIV_3mo_Sys, aes(x = DxDate, y = slideAvg, group = Asx)) +
+  geom_point(aes(color = Asx, shape = Asx), size = 2) +
+  geom_line(aes(color = Asx), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average case count (N)",
+       shape = "Clinical Presentation", color = "Clinical Presentation") +
+  scale_y_continuous(breaks = round(seq(0, 80, by = 10),1)) +
+  ylim(0,80) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_system
+dev.off()
+
+png(paste("Three month sliding avg of count of HIV Facility subType.png",sep=""),units = "in",
+    width = 12,height = 7, res = 450)
+plot_system <- ggplot(df_HIV_3mo_Fac_Fig,aes(x = DxDate, y = slideAvg_count, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 15, by = 5),1)) +
+  ylim(c(0,15)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~Asx, ncol = 2)
+plot_system
+dev.off()
+
+png(paste("Three month sliding avg of case rate of HIV Facility subType.png",sep=""),units = "in",
+    width = 12,height = 7, res = 450)
+plot_system <- ggplot(df_HIV_3mo_Fac_Fig[df_HIV_3mo_Fac_Fig$DxDate > "2018-12-31" &
+                                           df_HIV_3mo_Fac_Fig$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month average case rate (per 100,000 person-months)") +
+  scale_y_continuous(breaks = round(seq(0, 500, by = 50),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~Asx, ncol = 2)
+plot_system
+dev.off()
+
+
+png(paste("3 month avg of case rate of HIV over time Facility log scale subType.png",sep=""),
+    units = "in",width = 12,height = 7,res = 450)
+plot_system <- ggplot(df_HIV_3mo_Fac_Fig[df_HIV_3mo_Fac_Fig$DxDate > "2018-12-31" &
+                                           df_HIV_3mo_Fac_Fig$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = "3-month average case rate (per 100,000 person-months)") +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9)) +
+  facet_wrap(~Asx, ncol = 2)
+plot_system
+dev.off()
+
+png(paste("Coefficient of Variance HIV by Subtype.png",sep=""),
+    units = "in",width = 12,height = 7,res = 450)
+df_CoV_plot <- rbind(df_CoV_overall,df_CoV_symptomatic,df_CoV_asymptomatic)
+df_CoV_plot$disease <- c(rep("Overall cases",20),rep("Symptomatic cases",20),rep("Asymptomatic cases",20))
+ggplot(df_CoV_plot, aes(x = disease, y = cv)) +
+  geom_boxplot() +
+  theme_bw() +
+  scale_y_continuous(limits = c(0,10)) +
+  labs(x = "Clinical presentation", y = "Coefficient of variance") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+dev.off()
+
+#### OUTDATED FIGURES ####
+png(paste("Seasonal analysis of incidence rate of HIV Facility.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_HIV_seasonal_Fac[df_HIV_seasonal_Fac$year > 2018,],
+                      aes(x = reorder(month_label,month), y = mean_incRate, fill = year_label)) +
+  geom_bar(position=position_dodge(), stat="identity", width = 0.9) +
+  geom_errorbar(aes(ymin = max(mean_incRate-sd_incRate), ymax=mean_incRate+sd_incRate),
+                position = position_dodge(width = 0.9), width =0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Case rate (per 100,000 p-d)", fill = "Year") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_system
+dev.off()
+
+png("case count of HIV over time System.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_aggHIVSystem, aes(x = DxDate, y = count)) +
+  geom_point(aes(color = Asx, shape = Asx), size = 2) +
+  geom_line(aes(color = Asx, shape = Asx), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 100, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13))
+plot_tb_system
+dev.off()
+
+
+png("case count of HIV over time Facility.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggHIVFac, aes(x = DxDate, y = count)) +
+  geom_point(aes(color = Asx, shape = Asx), size = 1) +
+  geom_line(aes(color = Asx, shape = Asx), size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 20, by = 5),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`Facility at Diagnosis`, ncol = 5)
+plot_casesTb_fac
+dev.off()
+
+
+png("case count of HIV over time Facility log scale.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggHIVFac, aes(x = DxDate, y = count)) +
+  geom_point(aes(color = Asx, shape = Asx), size = 1) +
+  geom_line(aes(color = Asx, shape = Asx), size=0.4) +
+  theme_bw() +
+  labs(x = "Date", y = "Incident case count (N)") +
+  scale_y_log10() +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~`Facility at Diagnosis`, ncol = 5)
+plot_casesTb_fac
+dev.off()
+
+
+
+
+df_facHIVOverall <- df_aggCasesFac[df_aggCasesFac$`ICD Group` == "HIV",]
+df_facHIVOverall <- df_facHIVOverall[!is.na(df_facHIVOverall$incRate),]
+df_facHIVOverall$PopEstimate <- 100000*df_facHIVOverall$count/(30*df_facHIVOverall$incRate)
+
+png("Case rate of HIV overall over time Facility.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_facHIVOverall,aes(x = DxDate, y = incRate, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  theme_bw() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_y_continuous(breaks = round(seq(0, 1500, by = 100),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_tb_system
+dev.off()
+
+mean_data <- data.frame(DxDate = unique(df_facHIVOverall$DxDate),
+                        incRate = 100000*aggregate(count ~ DxDate, df_facHIVOverall, FUN=sum)$count/
+                          (30*aggregate(PopEstimate ~ DxDate, df_facHIVOverall, FUN=sum)$PopEstimate))
+
+png("Case rate of HIV overall over time Facility log scale.png", units = "in", width = 12, height = 5, res = 450)
+plot_tb_system <- ggplot(df_facHIVOverall,aes(x = DxDate, y = incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = mean_data, aes(x = DxDate, y = incRate), color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_tb_system
+dev.off()
+
+mean_data <- df_aggHIVFac[!is.na(df_aggHIVFac$incRate),] %>% group_by(DxDate, Asx) %>%
+  summarize(MeanValue = mean(incRate))
+png("case rate by HIV type over time Facility log scale.png", units = "in", width = 20, height = 10, res = 450)
+plot_casesTb_fac <- ggplot(df_aggHIVFac[!is.na(df_aggHIVFac$incRate),],
+                           aes(x = DxDate, y = incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 1) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.4) +
+  geom_smooth(data = mean_data, aes(x = DxDate, y = MeanValue), color = "black", size = 1) +
+  theme_bw() +
+  labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+  scale_y_log10() +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+        legend.text = element_text(size = 13),axis.text.x = element_text(angle = 90, hjust = 1)) +
+  facet_wrap(~Asx, ncol = 2)
+plot_casesTb_fac
+dev.off()
+
+
+
+
+#Quick Epidemiology analyses - age, gender and country of origin
+
+table(df_hiv$`Citizen of Country`)
+
+table(df_hiv$Gender)
+
+summary(df_hiv$Age)
+
+#Number of cases by country of origin, system and facility level
+table(df_hiv$`Citizen of Country`)
+table(df_hiv$`Citizen of Country`,df_hiv$`Facility at Diagnosis`)
+
+
+
+
+```
+
+```{r Tb/HIV ratios}
+
+df_TB_HIV_ratio <- merge(df_TbAggFac_overall,df_HIVAggFac_overall, by = c("DxMonth","Facility at Diagnosis","DxDate"))
+colnames(df_TB_HIV_ratio) <- c("DxMonth","Facility at Diagnosis","DxDate","count Tb","incRate_Tb","count HIV","incRate_HIV")
+
+df_TB_HIV_ratio$TbHIVratio <- df_TB_HIV_ratio$incRate_Tb/df_TB_HIV_ratio$incRate_HIV
+df_TB_HIV_ratio$TbHIVratio[df_TB_HIV_ratio$incRate_Tb == 0 & df_TB_HIV_ratio$incRate_HIV == 0] <- 0
+df_TB_HIV_ratio$TbHIVratio[df_TB_HIV_ratio$TbHIVratio == Inf] <- NA
+
+df_avg <- df_TB_HIV_ratio %>% group_by(DxDate) %>%
+  summarize(mean_valueTB = mean(incRate_Tb, na.rm=T),
+            mean_valueHIV = mean(incRate_HIV, na.rm=T),.groups = 'drop')
+df_avg$TbHIVratio <- df_avg$mean_valueTB/df_avg$mean_valueHIV
+
+df_TB_HIV_ratio$include_figures <- !df_TB_HIV_ratio$`Facility at Diagnosis` %in%
+    c("Varick Street SPC","New York City Hold Room")
+
+
+
+png(paste("TB to HIV case rate ratio Facility 2019 to 2023.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_TB_HIV_ratio,
+                      aes(x = DxDate, y = TbHIVratio)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = TbHIVratio), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = "Tb-to-HIV case rate ratio") +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_system
+dev.off()
+
+```
+
+
+
+```{r Flu National Data}
+natFlu <- read_csv("/Users/rgupta97/Downloads/FluViewPhase2Data/ILINet.csv",skip = 1)
+natFlu <- natFlu[,c("YEAR","WEEK","ILITOTAL")]
+colnames(natFlu) <- c("year","week_cdc","flu_hosp")
+
+week_to_month <- function(week,year){
+  date <- as.Date(paste(year,week,1,sep="-"), format="%Y-%U-%u")
+  for(i in 1:length(date)){
+    if(is.na(date[i])){date[i] <- as.Date(paste(year(date[i-1]),12,31,sep="-"), format="%Y-%m-%d")}
+  } #Week 53 keeps returning NA
+  DxMonth <- format(date,"%Y-%m")
+  return(DxMonth)
+}
+
+natFlu$DxMonth <- week_to_month(natFlu$week_cdc,natFlu$year)
+
+natFluAgg <- aggregate(natFlu$flu_hosp ~ natFlu$DxMonth, FUN=sum)
+colnames(natFluAgg) <- c("DxMonth","fluCases")
+natFluAgg$DxDate <- as.Date(paste(natFluAgg$DxMonth,"-15",sep=''))
+
+#Population estimates
+
+
+years <- seq(2013,2024,by=1)
+
+populations <- c(310800339,313121454,315510861,317843286,319911489,321627363,
+                323186697,326761328,327418008,329346371,332122221,335424979)
+
+
+build_usPopDF <- function(years,populations){
+  for(i in 1:length(years)){
+    year <- years[i]
+    pop <- populations[i]
+    
+    df_temp <- data.frame(date = seq(from = as.Date(paste(year,"-01-15",sep="")), to = as.Date(paste(year,"-12-15",sep="")),
+                                     by = "1 month"),
+                          population = rep(pop))
+    
+    if(i == 1){df_USpop <- df_temp}
+    if(i > 1){df_USpop <- rbind(df_USpop,df_temp)}
+  }
+
+  return(df_USpop)
+}
+
+df_usPop <- build_usPopDF(years,populations)
+
+natFluAgg <- merge(natFluAgg,df_usPop, by.x = "DxDate", by.y = "date", all.x = T)
+
+natFluAgg$fluIncRate <- 100000*natFluAgg$fluCases/natFluAgg$population
+
+slideAvg <- c()
+slideAvgRate <- c()
+for(i in 2:(nrow(natFluAgg) - 1)){
+  slideAvg[i-1] <- mean(natFluAgg$fluCases[(i-1):(i+1)])
+  slideAvgRate[i-1] <- mean(natFluAgg$fluIncRate[(i-1):(i+1)])
+}
+slideAvg <- c(NA,slideAvg,NA)
+slideAvgRate <- c(NA,slideAvgRate,NA)
+natFluAgg$slideAvgCount <- slideAvg
+natFluAgg$slideAvgRate <- slideAvgRate
+natFluAgg$group <- "National"
+natFluAgg$year <- year(natFluAgg$DxDate)
+
+natFluAgg <- natFluAgg[natFluAgg$DxDate >= "2019-01-01" & natFluAgg$DxDate <= "2023-10-01",]
+
+#1. Convert CDC week and year data to month and year data
+#2. Divide by (US population * 7 days) for person-day data
+#3. Add to Flu graph (make separate version for Appendix)
+
+# PLOTS
+df_slideAvgSys <- df_flu_3mo_Sys
+df_slideAvgFac <- df_flu_3mo_Fac
+disease <- "influenza"
+df_slideAvgSys <- df_slideAvgSys[df_slideAvgSys$DxDate >= as.Date("2019-01-15"),]
+df_slideAvgFac$include_figures <- !df_slideAvgFac$`Facility at Diagnosis` %in%
+    c("Varick Street SPC","New York City Hold Room")
+
+png(paste("3-month average count of ", disease, " System with National Data.png", sep = ""), 
+    units = "in", width = 12, height = 5, res = 450)
+plot_system <- ggplot(df_slideAvgSys, aes(x = DxDate, y = slideAvg)) +
+  geom_point(size = 2, color = "blue") +
+  geom_line(size = 0.6, color = "blue") +
+  geom_line(data = natFluAgg, aes(x = DxDate, y = slideAvgCount / 4000), 
+            color = "orange", size = 0.9, linetype = 4) +
+  theme_bw() +
+  labs( x = "Date", y = "3-month averaged case count (N)") +
+  scale_y_continuous(breaks = round(seq(0, 150, by = 10), 1), sec.axis = sec_axis(~ . * 4000,
+      name = "National 3-month average count \n (N; scaled 4000)")) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family = "Times New Roman"), axis.text = element_text(size = 14),
+    axis.title.y.right = element_text(color = "black", size = 17, face = "bold"),
+    axis.title.x = element_text(size = 17, face = "bold"), axis.title.y = element_text(size = 17, face = "bold"),
+    legend.title = element_text(size = 15), legend.text = element_text(size = 14))
+plot_system
+dev.off()
+ggsave(paste("3-month average count of ", disease, " System with National Data.png", sep = ""),
+       plot_system, width = 12, height = 5, dpi = 450)
+
+
+png(paste("Three month sliding avg of case rate of ",disease," Facility with Nat Data.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_slideAvgFac[year(df_slideAvgFac$DxDate) > 2018 & df_slideAvgFac$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate, group = `Facility at Diagnosis`)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_line(data = natFluAgg[natFluAgg$year > 2018 & natFluAgg$year < 2024,],
+            aes(x = DxDate, y = slideAvgRate, group = group), color = "black", size = 1, linetype = 1) +
+  theme_bw() +
+  labs(x = "Date", y = "3-month averaged case rate (per 100,000 person-days)") +
+  scale_y_continuous(limits = c(0,300), breaks = round(seq(0, 300, by = 50),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+        legend.text = element_text(size = 9))
+plot_system
+dev.off()
+ggsave(paste("Three month sliding avg of case rate of ",disease," Facility with Nat Data.png", sep = ""),
+       plot_system, width = 12, height = 5, dpi = 450)
+
+```
+
+```{r Vaccine Preventable disease analysis}
+#Vaccine Preventables: Measles, Mumps, Typhoid, Tetanus, Influenza, Hepatitis A
+#Typhoid - 2 cases; one sub-type
+#Tetanus - 1 case; one sub-type
+#Measles - 24 cases; one sub-type
+#Mumps - 263 cases; two sub-types (with or without complications)
+#Hepatitis A - 521 cases; two sub-types (with or without complications)
+
+#Analyses and plots generated for Measles, Mumps and Hep A.
+
+df_HepA <- df_systemInf2[df_systemInf2$`ICD Group` == "Hepatitis A",]
+df_HepA$subType <- "Hepatitis A with complications"
+df_HepA$subType[df_HepA$`ICD Code` %in% c("070.1","B15.9")] <- "Hepatitis A without complications"
+
+df_Typhoid <- df_systemInf2[df_systemInf2$`ICD Group` == "Typhoid",]
+df_Typhoid$subType <- "Typhoid"
+
+df_Tetanus <- df_systemInf2[df_systemInf2$`ICD Group` == "Tetanus",]
+df_Tetanus$subType <- "Tetanus"
+
+df_Measles <- df_systemInf2[df_systemInf2$`ICD Group` == "Measles",]
+df_Measles$subType <- "Measles"
+
+df_Mumps <- df_systemInf2[df_systemInf2$`ICD Group` == "Mumps",]
+df_Mumps$subType <- "Mumps with complications"
+df_Mumps$subType[df_Mumps$`ICD Code` %in% c("072.9","B26.9")] <- "Mumps without complications"
+
+df_Mumps$subType <- "Mumps with complications"
+df_Mumps$subType[df_Mumps$`ICD Code` %in% c("072.9","B26.9")] <- "Mumps without complications"
+
+df_flu <- df_systemInf2[df_systemInf2$`ICD Group` == "Influenza",]
+df_flu$subType <- "Influenza without pneumonia"
+df_flu$subType[df_flu$`ICD Code` %in% c("J09.X1","J09.X3","J10.2")] <- "Influenza with pneumonia"
+
+
+#Cases by month at the facility level
+casesAggFac <- function(df, df_systemInf2,df_adp){
+  df_aggFac <- df %>% group_by(DxMonth,`Facility at Diagnosis`) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggFac$DxDate <- as.Date(paste(df_aggFac$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2018-10-15"), length=61, by="1 month")
+  
+  allFac <- unique(df_systemInf2$`Facility at Diagnosis`)
+  
+  df_allMonths_fac <- data.frame(DxDate = rep(allMonths,length(allFac)),
+                                 DxMonth = rep(format(allMonths,"%Y-%m"),length(allFac)),
+                                 `Facility at Diagnosis` = sort(rep(allFac,length(allMonths))))
+  colnames(df_allMonths_fac) <- c("DxDate", "DxMonth","Facility at Diagnosis")
+  
+  df_aggFac <- merge(df_aggFac, df_allMonths_fac, by = c("DxDate","DxMonth","Facility at Diagnosis"), all = T)
+  df_aggFac$count <- replace(df_aggFac$count, is.na(df_aggFac$count),0)
+  
+  df_aggFac$incRate <- NA
+  
+  for(i in 1:nrow(df_aggFac)){ df_aggFac$incRate[i] <- incRateCalc_updated(df_aggFac[i,],df_adp) }
+
+  df_aggFac$incRate[df_aggFac$DxDate < as.Date("2019-01-01")] <- NA
+
+  return(df_aggFac)
+}
+
+#Cases by month at the system level
+
+casesAggSystem <- function(df){
+  df_aggSystem <- df %>% group_by(DxMonth) %>%
+    summarise(count=n(), .groups = 'drop') %>% as.data.frame()
+  
+  df_aggSystem$DxDate <- as.Date(paste(df_aggSystem$DxMonth,"-15",sep=''))
+  
+  allMonths <- seq(as.Date("2018-10-15"), length=60, by="1 month")
+    
+  df_allMonths_system <- data.frame(DxDate = allMonths, DxMonth = format(allMonths,"%Y-%m"))
+  df_aggSystem <- merge(df_aggSystem, df_allMonths_system, by = c("DxDate","DxMonth"), all = T)
+  df_aggSystem$count <- replace(df_aggSystem$count, is.na(df_aggSystem$count),0)
+  
+  return(df_aggSystem)
+  
+}
+
+
+df_hepAggFac <- casesAggFac(df_HepA,df_systemInf2,df_adp)
+df_typhoidAggFac <- casesAggFac(df_Typhoid,df_systemInf2,df_adp) #Not included in plots or Epi
+df_tetanusAggFac <- casesAggFac(df_Tetanus,df_systemInf2,df_adp) #Not included in plots or Epi
+df_measlesAggFac <- casesAggFac(df_Measles,df_systemInf2,df_adp)
+df_mumpsAggFac <- casesAggFac(df_Mumps,df_systemInf2,df_adp)
+df_fluAggFac <- casesAggFac(df_flu,df_systemInf2,df_adp)
+
+df_hepAggSys <- casesAggSystem(df_HepA)
+df_typhoidAggSys <- casesAggSystem(df_Typhoid) #Not included in plots or Epi
+df_tetanusAggSys <- casesAggSystem(df_Tetanus) #Not included in plots or Epi
+df_measlesAggSys <- casesAggSystem(df_Measles)
+df_mumpsAggSys <- casesAggSystem(df_Mumps)
+df_fluAggSys <- casesAggSystem(df_flu)
+
+
+
+#Epidemiological analysis:
+epiAnalysis <- function(df){
+  
+  df$DxDate <- format(df$`Date of Diagnosis`,"%Y-%m")
+  df <- df[df$DxDate >= "2019-01",]
+  View(100*table(df$`Citizen of Country`)/nrow(df)) #Only include >1%
+  View(table(df$`Citizen of Country`))
+  print(table(df$Gender))
+  print(summary(df$Age))
+  print(sd(df$Age))
+  print(aggregate(Age ~ `Facility at Diagnosis`,df,FUN=mean))
+  
+  df_gender <- as.data.frame(df[df$Gender == "male",] %>% count(`Facility at Diagnosis`))
+  df_totalCases <- as.data.frame(df %>% count(`Facility at Diagnosis`))
+  df_gender <- merge(df_gender,df_totalCases, by = "Facility at Diagnosis", all = T)
+  df_gender$genderRatio <- 100*df_gender$n.x/df_gender$n.y
+  print(df_gender)
+  
+}
+
+epiAnalysis(df_HepA)
+epiAnalysis(df_Mumps)
+epiAnalysis(df_flu)
+epiAnalysis(df_Measles)
+epiAnalysis(df_flu)
+
+
+#Sliding average
+sliding_average_3mo_Sys <- function(df){
+  slideAvg <- c()
+  for(i in 2:(nrow(df) - 1)){
+    slideAvg[i-1] <- mean(df$count[(i-1):(i+1)])
+  }
+  df_slideAvg_sys <- data.frame(DxDate = df$DxDate[2:(nrow(df) - 1)],
+                                DxMonth = df$DxMonth[2:(nrow(df) - 1)],
+                                slideAvg)
+  
+  return(df_slideAvg_sys)
+}
+
+sliding_average_3mo_Fac <- function(df){
+  DxDate <- c()
+  DxMonth <- c()
+  slideAvg_count <- c()
+  slideAvg_incRate <- c()
+  fac <- c()
+  for(f in 1:length(unique(df$`Facility at Diagnosis`))){
+    df_fac <- df[df$`Facility at Diagnosis` == unique(df$`Facility at Diagnosis`)[f],]
+    for(i in 2:(nrow(df_fac) - 1)){
+      DxDate <- append(DxDate,df_fac$DxDate[i])
+      DxMonth <- append(DxMonth,df_fac$DxMonth[i])
+      fac <- append(fac,df_fac$`Facility at Diagnosis`[f])
+      slideAvg_count <- append(slideAvg_count,mean(df_fac$count[(i-1):(i+1)]))
+      slideAvg_incRate <- append(slideAvg_incRate,mean(df_fac$incRate[(i-1):(i+1)]))
+    }
+  }
+
+  df_slideAvg_fac <- data.frame(DxDate = DxDate,DxMonth = DxMonth, fac,
+                                slideAvg_count,slideAvg_incRate)
+  colnames(df_slideAvg_fac) <- c("DxDate","DxMonth","Facility at Diagnosis","slideAvg_count","slideAvg_incRate")
+  
+  return(df_slideAvg_fac)
+}
+
+df_HepA_3mo_Sys <- sliding_average_3mo_Sys(df_hepAggSys)
+df_mumps_3mo_Sys <- sliding_average_3mo_Sys(df_mumpsAggSys)
+df_flu_3mo_Sys <- sliding_average_3mo_Sys(df_fluAggSys)
+
+df_HepA_3mo_Fac <- sliding_average_3mo_Fac(df_hepAggFac)
+df_mumps_3mo_Fac <- sliding_average_3mo_Fac(df_mumpsAggFac)
+df_flu_3mo_Fac <- sliding_average_3mo_Fac(df_fluAggFac)
+
+
+#Seasonal averages
+#Grouped bar plots of average incidence rate by month
+#DF: mean case rate, sd of case rate, year, month
+seasonalAnalysis <- function(df){
+  month <- c()
+  year <- c()
+  mean_incRate <- c()
+  sd_incRate <- c()
+  mean_incCase <- c()
+  sd_incCase <- c()
+  for(i in 1:length(unique(df$DxDate))){
+    df_temp <- df[df$DxDate == unique(df$DxDate)[i],]
+    month <- append(month,month(df_temp$DxDate[1]))
+    year <- append(year,year(df_temp$DxDate[1]))
+    mean_incRate <- append(mean_incRate,mean(df_temp$incRate, na.rm = T))
+    sd_incRate <- append(sd_incRate,sd(df_temp$incRate, na.rm = T))
+    mean_incCase <- append(mean_incCase,mean(df_temp$count, na.rm = T))
+    sd_incCase <- append(sd_incCase,sd(df_temp$count, na.rm = T))
+  }
+  
+  df_seasonal <- data.frame(month,year,mean_incRate,sd_incRate,mean_incCase,sd_incCase)
+  df_seasonal$year_label <- as.character(df_seasonal$year)
+  df_seasonal$month_label <- month.abb[df_seasonal$month]
+  
+  return(df_seasonal)
+}
+
+df_HepA_seasonal_Fac <- seasonalAnalysis(df_hepAggFac)
+df_mumps_seasonal_Fac <- seasonalAnalysis(df_mumpsAggFac)
+df_flu_seasonal_Fac <- seasonalAnalysis(df_fluAggFac)
+
+df_HepA_seasonal_Fac <- df_HepA_seasonal_Fac %>% arrange(month,year)
+df_mumps_seasonal_Fac <- df_mumps_seasonal_Fac %>% arrange(month,year)
+df_flu_seasonal_Fac <- df_flu_seasonal_Fac %>% arrange(month,year)
+
+df_fluAggFac %>% group_by(month(DxDate)) %>% summarise(mean_incRate = mean(incRate, na.rm = TRUE))
+df_fluAggFac %>% group_by(month(DxDate)) %>% summarise(sd_incRate = sd(incRate, na.rm = TRUE))
+aov_flu <- aov(incRate ~ as.character(month(DxDate)), df_fluAggFac[df_fluAggFac$DxDate > "2019-01-01",])
+summary(aov_flu)
+TukeyHSD(aov_flu, conf.level = 0.95)
+
+df_hepAggFac %>% group_by(month(DxDate)) %>% summarise(mean_incRate = mean(incRate, na.rm = TRUE))
+df_hepAggFac %>% group_by(month(DxDate)) %>% summarise(sd_incRate = sd(incRate, na.rm = TRUE))
+aov_hep <- aov(incRate ~ as.character(month(DxDate)), df_hepAggFac[df_hepAggFac$DxDate > "2019-01-01",])
+summary(aov_hep)
+TukeyHSD(aov_hep, conf.level = 0.95)
+
+df_mumpsAggFac %>% group_by(month(DxDate)) %>% summarise(mean_incRate = mean(incRate, na.rm = TRUE))
+df_mumpsAggFac %>% group_by(month(DxDate)) %>% summarise(sd_incRate = sd(incRate, na.rm = TRUE))
+aov_mumps <- aov(incRate ~ as.character(month(DxDate)), df_mumpsAggFac[df_mumpsAggFac$DxDate > "2019-01-01",])
+summary(aov_mumps)
+TukeyHSD(aov_mumps, conf.level = 0.95)
+
+#plots
+casePlots_wSubType <- function(df_slideAvgSys,df_slideAvgFac,df_aggSystem,df_seasonal, df_aggFac, disease){
+  
+  df_avg <- df_slideAvgFac %>% group_by(DxDate) %>%
+  summarize(mean_value = mean(slideAvg_incRate, na.rm=T),.groups = 'drop')
+  
+  df_slideAvgFac$include_figures <- !df_slideAvgFac$`Facility at Diagnosis` %in%
+    c("Varick Street SPC","New York City Hold Room")
+  
+  png(paste("Monthly average count of ",disease," System 2019 to 2023 Ronit .png",sep=""),units = "in",
+      width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_slideAvgSys, aes(x = DxDate, y = slideAvg)) +
+    geom_point(size = 2) +
+    geom_line(size=0.6) +
+    theme_bw() +
+    labs(x = "Date", y = "3-month averaged case count (N)") +
+    scale_y_continuous(limits = c(0,40), breaks = round(seq(0, 40, by = 10),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+          legend.text = element_text(size = 13))
+  plot_system
+  dev.off()
+  ggsave(paste("3-month average count of ",disease," System 2019 to 2023.png",sep=""),
+         plot_system, width = 12, height = 5, dpi = 450)
+  
+  png(paste("Three month sliding avg of count of ",disease," Facility 2019 to 2023.png",sep=""),units = "in",
+      width = 12,height = 5, res = 450)
+  plot_system <- ggplot(df_slideAvgFac,aes(x = DxDate, y = slideAvg_count, group = `Facility at Diagnosis`)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    theme_bw() +
+    labs(x = "Date", y = "3-month averaged case count (N)") +
+    scale_y_continuous(limits = c(0,20), breaks = round(seq(0, 20, by = 5),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  ggsave(paste("Three month sliding avg of count of ",disease," Facility 2019 to 2023.png",sep=""),
+         plot_system, width = 12, height = 5, dpi = 450)  
+  
+  png(paste("Three month sliding avg of case rate of ",disease," Facility 2019 to 2023.png",sep=""),units = "in",
+      width = 12,height = 5, res = 450)
+  plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures,],
+                        aes(x = DxDate, y = slideAvg_incRate)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+    theme_bw() +
+    labs(x = "Date", y = "3-month averaged case rate (per 100,000 p-m)") +
+    scale_y_continuous(limits = c(0,300), breaks = round(seq(0, 300, by = 50),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  
+  png(paste("3 month avg of case rate of ",disease," over time Facility log scale 2019 to 2023.png",sep=""),
+      units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures,],
+                        aes(x = DxDate, y = slideAvg_incRate)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+    theme_bw() +
+    scale_y_log10() +
+    labs(x = "Date", y = "3-month averaged case rate (per 100,000 p-m)") +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  ggsave(paste("3 month avg of case rate of ",disease," over time Facility log scale 2019 to 2023.png", sep = ""),
+         plot_system, width = 12, height = 5, dpi = 450)
+  
+  
+  png(paste("Seasonal analysis of incidence rate of ",disease," Facility.png",sep=""),units = "in",
+      width = 12,height = 5, res = 450)
+  plot_system <- ggplot(df_seasonal[df_seasonal$year > 2018,],
+                        aes(x = reorder(month_label,month), y = mean_incRate, fill = year_label)) +
+    geom_bar(position=position_dodge(), stat="identity", width = 0.9) +
+    geom_errorbar(aes(ymin = max(mean_incRate-sd_incRate), ymax=mean_incRate+sd_incRate),
+                      position = position_dodge(width = 0.9), width =0.4) +
+    theme_bw() +
+    labs(x = "Month", y = paste0(disease, " case rate (per 100,000 p-m)"), fill = "Year") +
+    scale_y_continuous(limits = c(0,450), breaks = round(seq(0, 450, by = 50),1)) +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=15),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 16, face="bold"),
+          legend.text = element_text(size = 14))
+  plot_system
+  dev.off()
+  
+  #NEED TO PUT NAT COUNT ON SECOND AXIS
+
+  png(paste("3-month average count of ",disease," System with National Data log scale.png",sep=""),units = "in",
+      width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_slideAvgSys, aes(x = DxDate, y = slideAvg)) +
+    geom_point(size = 2) +
+    geom_line(size=0.6) +
+    geom_line(data = natFluAgg, aes(x = DxDate, y = slideAvgCount), color = "black", size = 2, linetype = 1) +
+    theme_bw() +
+    scale_y_log10() +
+    labs(x = "Date", y = "3-month averaged case count (N)") +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+          legend.text = element_text(size = 13))
+  plot_system
+  dev.off()
+  
+  png(paste("Three month sliding avg of case rate of ",disease," Facility with Nat Data.png",sep=""),units = "in",
+      width = 12,height = 5, res = 450)
+  plot_system <- ggplot(df_slideAvgFac[year(df_slideAvgFac$DxDate) > 2018 & df_slideAvgFac$include_figures,],
+                        aes(x = DxDate, y = slideAvg_incRate, group = `Facility at Diagnosis`)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    geom_line(data = natFluAgg[natFluAgg$year > 2018 & natFluAgg$year < 2024,],
+              aes(x = DxDate, y = slideAvgRate, group = group), color = "black", size = 1, linetype = 1) +
+    theme_bw() +
+    labs(x = "Date", y = "3-month averaged case rate (per 100,000 person-days)") +
+    scale_y_continuous(limits = c(0,450), breaks = round(seq(0, 450, by = 50),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+ggsave(paste("Three month sliding avg of case rate of ",disease," Facility with Nat Data.png", sep = ""),
+       plot_system, width = 12, height = 5, dpi = 450)
+  
+  
+    png(paste("Three month sliding avg of case rate of ",disease," Facility with Nat Data log scale.png",sep=""),units = "in", width = 12,height = 5, res = 450)
+  plot_system <- ggplot(df_slideAvgFac[year(df_slideAvgFac$DxDate) > 2018,],
+                        aes(x = DxDate, y = slideAvg_incRate, group = `Facility at Diagnosis`)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    geom_line(data = natFluAgg[natFluAgg$year > 2018 & natFluAgg$year < 2024,],
+              aes(x = DxDate, y = slideAvgRate, group = group), color = "black", size = 1, linetype = 1) +
+    theme_bw() +
+    scale_y_log10() +
+    labs(x = "Date", y = "3-month averaged case rate (per 100,000 person-days)") +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  
+  
+  png(paste("case count of ",disease," over time System 2019 to 2023.png",sep=""),units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_aggSystem, aes(x = DxDate, y = count)) +
+    geom_point(size = 2) +
+    geom_line(size=0.6) +
+    theme_bw() +
+    labs(x = "Date", y = "Case count (N)") +
+    scale_y_continuous(breaks = round(seq(0, 100, by = 10),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 15),
+          legend.text = element_text(size = 13))
+  plot_system
+  dev.off()
+  
+  png(paste("case count of ",disease," over time Facility 2019 to 2023.png",sep=""),units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_aggFac,aes(x = DxDate, y = count, group = `Facility at Diagnosis`)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    theme_bw() +
+    labs(x = "Date", y = "Monthly case count (N)") +
+    scale_y_continuous(breaks = round(seq(0, 130, by = 5),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  
+  
+  df_facOverall <- df_aggCasesFac[df_aggCasesFac$`ICD Group` == disease,]
+  df_facOverall <- df_facOverall[!is.na(df_facOverall$incRate),]
+  df_facOverall$PopEstimate <- 100000*df_facOverall$count/(30*df_facOverall$incRate)
+  
+  png(paste("case rate of ",disease," over time Facility 2019 to 2023.png",sep=""),units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_facOverall,aes(x = DxDate, y = incRate, group = `Facility at Diagnosis`)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    theme_bw() +
+    labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+    scale_y_continuous(breaks = round(seq(0, 1500, by = 100),1)) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  
+  
+  mean_data <- data.frame(DxDate = unique(df_facOverall$DxDate),
+                        incRate = 100000*aggregate(count ~ DxDate, df_facOverall, FUN=sum)$count/
+                          (30*aggregate(PopEstimate ~ DxDate, df_facOverall, FUN=sum)$PopEstimate))
+  png(paste("case rate of ",disease," over time Facility log scale.png",sep=""),
+      units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_facOverall,aes(x = DxDate, y = incRate)) +
+    geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+    geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+    geom_smooth(data = mean_data, aes(x = DxDate, y = incRate), color = "black", size = 1) +
+    theme_bw() +
+    scale_y_log10() +
+    labs(x = "Date", y = "Monthly case rate (per 100,000 persons)") +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=12),
+          axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 12),
+          legend.text = element_text(size = 9))
+  plot_system
+  dev.off()
+  
+}
+
+casePlots_wSubType(df_hepAggSys,df_hepAggFac,"Hepatitis A") #Hepatitis A - Plots
+casePlots_wSubType(df_mumpsAggSys,df_mumpsAggFac,"Mumps") #Mumps - Plots
+casePlots_wSubType(df_measlesAggSys,df_measlesAggFac,"Measles") #Measles - Plots
+casePlots_wSubType(df_fluAggSys,df_fluAggFac,"Influenza") #Influenza - Plots
+
+```
+
+```{r Revised figures for journal 07312025}
+#Need to feed sliding average facility, system and disease name
+#Need to update figure legends and axes for each disease
+
+#SYSTEM OPTIONS
+df_slideAvgSys <- df_HepA_3mo_Sys
+#df_slideAvgSys <- df_mumps_3mo_Sys
+#df_slideAvgSys <- df_flu_3mo_Sys
+
+#FACILITY OPTIONS
+df_slideAvgFac <- df_HepA_3mo_Fac
+#df_slideAvgFac <- df_mumps_3mo_Fac
+#df_slideAvgFac <- df_flu_3mo_Fac
+
+#SEASONAL OPTIONS
+df_seasonal <- df_HepA_seasonal_Fac
+#df_seasonal <- df_flu_seasonal_Fac
+#df_seasonal <- df_mumps_seasonal_Fac
+
+#DISEASE NAMES
+disease <- "hepatitis A"
+#disease <- "mumps"
+#disease <- "influenza"
+
+df_avg <- df_slideAvgFac %>% group_by(DxDate) %>%
+  summarize(mean_value = mean(slideAvg_incRate, na.rm=T),.groups = 'drop')
+
+df_slideAvgFac$include_figures <- !df_slideAvgFac$`Facility at Diagnosis` %in%
+  c("Varick Street SPC","New York City Hold Room")
+
+
+##### OPTION FOR TOP 5 LABELED #####
+
+#Filter top 5 facility names
+top5_facilities <- df_slideAvgFac %>% group_by(`Facility at Diagnosis`) %>%
+  summarise(avg_rate = mean(slideAvg_incRate, na.rm = TRUE)) %>%
+  arrange(desc(avg_rate)) %>% slice_head(n = 5) %>% pull(`Facility at Diagnosis`)
+
+#Label the top 5 facilities
+df_slideAvgFac <- df_slideAvgFac %>%
+  mutate(Facility_Group = ifelse(`Facility at Diagnosis` %in% top5_facilities,
+                                 as.character(`Facility at Diagnosis`),"Other facilities (N=13)"))
+
+#Re-order for legend
+facility_levels <- c(top5_facilities, "Other facilities (N=13)")
+df_slideAvgFac$Facility_Group <- factor(df_slideAvgFac$Facility_Group, 
+                                        levels = facility_levels)
+
+#Shorten text for legend
+levels(df_slideAvgFac$Facility_Group) <- str_wrap(levels(df_slideAvgFac$Facility_Group), width = 25)
+
+#Colors to use
+bright_colors <- c("#E41A1C", "#377EB8", "#4DAF4A", "#FF7F00", "#984EA3")
+
+#Linear plot
+png(paste("Three month sliding avg of case rate of ", disease," Facility 2019 to 2023 top 5.png", sep = ""),
+    units = "in", width = 12, height = 5, res = 450)
+
+plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures, ],
+                      aes(x = DxDate, y = slideAvg_incRate, color = Facility_Group)) +
+  geom_point(size = 2) +
+  geom_line(size = 0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value),
+              method = "loess", se = TRUE, color = "black", size = 1, inherit.aes = FALSE) +
+  theme_bw() +
+  labs(x = "Date", y = paste0(" 3-month sliding averaged ", disease, " case rate \n (per 100,000 p-m)"),
+       color = "Facility at diagnosis") +
+  scale_y_continuous(limits = c(0, 120), breaks = round(seq(0, 120, by = 20), 1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  scale_color_manual(values = c(bright_colors,"grey70")) +
+  guides(color = guide_legend(keywidth = 1.5, keyheight = 1)) +
+  theme(text = element_text(family = "Times New Roman"),
+        axis.text = element_text(size = 15),
+        axis.title = element_text(size = 15, face = "bold"),
+        legend.title = element_text(size = 15),
+        legend.text = element_text(size = 14, lineheight = 0.8),
+        legend.position = "right",
+        legend.box.margin = margin(0, 25, 0, 0),
+        legend.key.width  = unit(1.2, "lines"),
+        legend.spacing.y = unit(1.5, "lines")) +
+  guides(color = guide_legend(byrow = TRUE))
+
+print(plot_system)
+dev.off()
+
+postscript("Figure 1C.eps",family = "Times New Roman", width = 12, height = 5,
+           horizontal = FALSE, onefile = FALSE, paper = "special")
+print(plot_system)
+dev.off()
+
+
+#Log plot
+png(paste("Three month sliding avg of case rate of ", disease," Facility 2019 to 2023 top 5 log.png", sep = ""),
+    units = "in", width = 12, height = 5, res = 450)
+
+plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures, ],
+                      aes(x = DxDate, y = slideAvg_incRate, color = Facility_Group)) +
+  geom_point(size = 2) +
+  geom_line(size = 0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value),
+              method = "loess", se = TRUE, color = "black", size = 1, inherit.aes = FALSE) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = paste0(" 3-month sliding averaged ", disease, " case rate \n (per 100,000 p-m)"),
+       color = "Facility at diagnosis") +
+  scale_y_log10(limits = c(1, 300), breaks = c(1,10,100,300)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  scale_color_manual(values = c(bright_colors,"grey70")) +
+  theme(text = element_text(family = "Times New Roman"),
+        axis.text = element_text(size = 15),
+        axis.title = element_text(size = 15, face = "bold"),
+        legend.title = element_text(size = 15),
+        legend.text = element_text(size = 14, lineheight = 0.8),
+        legend.position = "right",
+        legend.box.margin = margin(0, 25, 0, 0),
+        legend.key.width  = unit(1.2, "lines"),
+        legend.spacing.y = unit(1.5, "lines")) +
+  guides(color = guide_legend(byrow = TRUE))
+
+print(plot_system)
+dev.off()
+
+postscript("Figure 1D.eps",family = "Times New Roman", width = 12, height = 5,
+           horizontal = FALSE, onefile = FALSE, paper = "special")
+print(plot_system)
+dev.off()
+
+#Figure 2. Seasonal Analysis
+png(paste("Seasonal analysis of incidence rate of ",disease," Facility.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_seasonal[df_seasonal$year > 2018,],
+                      aes(x = reorder(month_label,month), y = mean_incRate, fill = year_label)) +
+  geom_bar(position=position_dodge(), stat="identity", width = 0.9) +
+  geom_errorbar(aes(ymin = max(mean_incRate-sd_incRate), ymax=mean_incRate+sd_incRate),
+                position = position_dodge(width = 0.9), width =0.4) +
+  theme_bw() +
+  labs(x = "Month", y = paste0(disease, " case rate (per 100,000 p-m)"), fill = "Year") +
+  scale_y_continuous(limits = c(0,450), breaks = round(seq(0, 450, by = 50),1)) +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=15),
+        axis.title = element_text(size=17, face="bold"), legend.title = element_text(size = 16, face="bold"),
+        legend.text = element_text(size = 14))
+plot_system
+dev.off()
+
+postscript("Figure 2A.eps",family = "Times New Roman", width = 12, height = 5,
+           horizontal = FALSE, onefile = FALSE, paper = "special")
+print(plot_system)
+dev.off()
+
+##### OPTIONS WITH ALL LINES COLOR CODED AND LABELED #####
+# 3 MONTH SLIDING AVERAGE RATE LINEAR SCALE
+png(paste("Three month sliding avg of case rate of ",disease," Facility 2019 to 2023.png",sep=""),units = "in",
+    width = 12,height = 5, res = 450)
+plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  labs(x = "Date", y = paste0(" 3-month sliding averaged ",disease, " case rate \n (per 100,000 p-m)")) +
+  scale_y_continuous(limits = c(0,120), breaks = round(seq(0, 120, by = 20),1)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=15),
+        axis.title = element_text(size=15, face="bold"), legend.title = element_text(size = 13),
+        legend.text = element_text(size = 13))
+plot_system
+dev.off()
+
+# 3 MONTH SLIDING AVERAGE RATE LOG SCALE
+png(paste("3 month avg of case rate of ",disease," over time Facility log scale 2019 to 2023.png",sep=""),
+    units = "in",width = 12,height = 5,res = 450)
+plot_system <- ggplot(df_slideAvgFac[df_slideAvgFac$DxDate > "2018-12-31" & df_slideAvgFac$include_figures,],
+                      aes(x = DxDate, y = slideAvg_incRate)) +
+  geom_point(aes(color = `Facility at Diagnosis`), size = 2) +
+  geom_line(aes(color = `Facility at Diagnosis`), size=0.6) +
+  geom_smooth(data = df_avg, aes(x = DxDate, y = mean_value), 
+              method = "loess", se = T, color = "black", size = 1) +
+  theme_bw() +
+  scale_y_log10() +
+  labs(x = "Date", y = paste0(" 3-month sliding averaged ",disease, " case rate \n (per 100,000 p-m)")) +
+  #scale_y_log10(limits = c(0.1, 150), breaks = c(0.1, 1, 10, 100)) +
+  scale_x_date(breaks = "1 year", date_labels = "%Y") +
+  theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=15),
+        axis.title = element_text(size=16, face="bold"), legend.title = element_text(size = 13),
+        legend.text = element_text(size = 13))
+plot_system
+dev.off()
+ggsave(paste("3 month avg of case rate of ",disease," over time Facility log scale 2019 to 2023.png", sep = ""),
+       plot_system, width = 12, height = 5, dpi = 450)
+  
+  
+
+```
+
+
+```{r Outbreak Analysis}
+
+outbreakAnalysis <- function(df_aggFac){
+  df_aggFac$outbreak <- df_aggFac$count >= 3
+  
+  allMonths <- seq(as.Date("2013-11-15"), length=120, by="1 month")
+  df_Outbreaks <- data.frame(facility = c(), outbreakDuration = c(),
+                             outbreakStart = c(), outbreakEnd = c(),
+                             outbreakCaseCount = c())
+  
+  for(fac in 1:length(unique(df_aggFac$`Facility at Diagnosis`))){
+    df_temp <- df_aggFac[df_aggFac$`Facility at Diagnosis` == unique(df_aggFac$`Facility at Diagnosis`)[fac],]
+    
+    facility <- unique(df_aggFac$`Facility at Diagnosis`)[fac]
+    # missingMonths <- allMonths[!allMonths %in% df_temp$DxDate]
+    # missingMonths_df <- data.frame(DxMonth = rep(NA,length(missingMonths)),
+    #                                `Facility at Diagnosis` = rep(facility,length(missingMonths)),
+    #                                count = rep(0,length(missingMonths)),
+    #                                DxDate = missingMonths,
+    #                                incRate = rep(0,length(missingMonths)),
+    #                                outbreak = rep(FALSE,length(missingMonths)))
+    # colnames(missingMonths_df) <- colnames(df_temp)
+    # 
+    # df_temp <- rbind(df_temp,missingMonths_df)
+    
+    df_temp <- df_temp %>% arrange(DxDate)
+    
+    nonOutbreakMonths <- c(0, which(!df_temp$outbreak), nrow(df_temp) + 1)
+    
+    outbreaksDurations <- diff(nonOutbreakMonths) - 1
+    outbreaksDurations <- outbreaksDurations[outbreaksDurations > 0]
+    
+    list_startMonth <- c()
+    list_endMonth <- c()
+    list_caseCount <- c()
+    list_duration <- c()
+    for(i in 1:(length(nonOutbreakMonths)-1)){
+      startMonth <- NA
+      endMonth <- NA
+      cases <- NA
+      duration <- NA
+      
+      if(nonOutbreakMonths[i+1] - nonOutbreakMonths[i] > 1){
+        startMonth <- df_temp$DxMonth[nonOutbreakMonths[i] + 1]
+        endMonth <- df_temp$DxMonth[nonOutbreakMonths[i+1] - 1]
+        cases <- sum(df_temp$count[(nonOutbreakMonths[i] + 1):(nonOutbreakMonths[i+1] - 1)])
+        duration <- nonOutbreakMonths[i+1] - nonOutbreakMonths[i] - 1
+      }
+      list_startMonth[i] <- startMonth
+      list_endMonth[i] <- endMonth
+      list_caseCount[i] <- cases
+      list_duration[i] <- duration
+      
+    }
+    
+    list_startMonth <- list_startMonth[!is.na(list_startMonth)]
+    list_endMonth <- list_endMonth[!is.na(list_endMonth)]
+    list_caseCount <- list_caseCount[!is.na(list_caseCount)]
+    list_duration <- list_duration[!is.na(list_duration)]
+    
+
+    if(length(list_startMonth) > 0){
+      df_Outbreaks <- rbind(df_Outbreaks,
+                               data.frame(facility = rep(facility,length(list_startMonth)),
+                                          outbreakDuration = list_duration,
+                                          outbreakStart = list_startMonth,
+                                          outbreakEnd = list_endMonth,
+                                          outbreakCaseCount = list_caseCount))
+    }
+  }
+  
+  
+  return(df_Outbreaks)
+}
+
+outbreakMetrics <- function(df_Outbreaks){
+  #Count of outbreaks by facility
+  print(table(df_Outbreaks$facility))
+  
+  #Total number of outbreak months per facility
+  print(aggregate(df_Outbreaks$outbreaks,list(df_Outbreaks$facility),FUN=sum))
+  
+  #Mean duration of outbreak per facility
+  print(aggregate(df_Outbreaks$outbreaks,list(df_Outbreaks$facility),FUN=mean))
+  
+  #Max duration of outbreak per facility
+  print(aggregate(df_Outbreaks$outbreaks,list(df_Outbreaks$facility),FUN=max))
+}
+
+df_HepOutbreak <- outbreakAnalysis(df_hepAggFac)
+df_FluOutbreak <- outbreakAnalysis(df_fluAggFac)
+df_MumpsOutbreak <- outbreakAnalysis(df_mumpsAggFac)
+df_TbOutbreak <- outbreakAnalysis(df_TbAggFac_overall)
+df_HIVOutbreak <- outbreakAnalysis(df_HIVAggFac_overall)
+
+outbreakMetrics(df_HepOutbreak) #Hepatitis A Outbreak Metrics
+outbreakMetrics(df_FluOutbreak) #Influenza Outbreak Metrics
+outbreakMetrics(df_MumpsOutbreak) #Mumps Outbreak Metrics
+outbreakMetrics(df_TbOutbreak) #Tb Outbreak Metrics
+outbreakMetrics(df_HIVOutbreak) #HIV Outbreak Metrics
+
+
+plot_Outbreaks <- function(df_aggFac, disease, scaleFactor){
+  df_aggFac$outbreak <- df_aggFac$count >= 3
+  df_aggFac <- df_aggFac[df_aggFac$outbreak == T,]
+  df_temp <- as.data.frame(table(df_aggFac$DxDate))
+  colnames(df_temp) <- c("DxDate","Outbreak_count")
+  df_temp$DxDate <- as.Date(df_temp$DxDate)
+  df_temp2 <- aggregate(count ~ DxDate, df_aggFac, FUN=sum)
+  colnames(df_temp2) <- c("DxDate","Outbreak_cases")
+  df_temp2$DxDate <- as.Date(df_temp2$DxDate)
+  df_outbreak <- merge(df_temp, df_temp2, by.x = "DxDate", by.y = "DxDate")
+  
+  png(paste("Outbreaks of ",disease," over time System.png",sep=""),units = "in",width = 12,height = 5,res = 450)
+  plot_system <- ggplot(df_outbreak) +
+    geom_bar(aes(x=DxDate, y=Outbreak_count),stat="identity", color = "#FFC20A", fill = "#FFC20A")+ 
+    geom_line(aes(x=DxDate, y=Outbreak_cases/scaleFactor),stat="identity",size=2, color = "#0C7BDC") +
+    geom_point(aes(x=DxDate, y=Outbreak_cases/scaleFactor),stat="identity",size=2, color = "#0C7BDC") +
+    theme_bw() +
+    labs(x = "Date", y = paste0(disease," outbreak count (N)")) +
+    scale_y_continuous(breaks = round(seq(0, 15, by = 1),1), sec.axis=sec_axis(~.*scaleFactor,name="Outbreak case count (N)")) +
+    scale_x_date(breaks = "1 year", date_labels = "%Y") +
+    theme(text = element_text(family="Times New Roman"), axis.text = element_text(size=17),
+          axis.title = element_text(size=19, face="bold"), legend.title = element_text(size = 17),
+          legend.text = element_text(size = 13))
+  plot_system
+  dev.off()
+  
+  postscript("Figure 3C.eps",family = "Times New Roman", width = 12, height = 5,
+             horizontal = FALSE, onefile = FALSE, paper = "special")
+  print(plot_system)
+  dev.off()
+  
+}
+
+plot_Outbreaks(df_hepAggFac, "Hepatitis A", 10)
+plot_Outbreaks(df_fluAggFac, "Influenza", 25)
+plot_Outbreaks(df_mumpsAggFac, "Mumps", 10)
+plot_Outbreaks(df_TbAggFac_overall, "Tuberculosis", 15)
+plot_Outbreaks(df_HIVAggFac_overall, "HIV", 10)
+
+
+```
+
+
+```{Spatiotemporal analysis}
+
+#STEPS
+#1. Get zip code for each facility and build table
+#2. Build dataset of average incRate by facility in total and for each year
+#3. Merge dataset in Step 2. with the coordinate frame
+#4. Build figure for overall incRate by facility
+#5. Build figure for incRate by year for facility
+#6. Build figure for count overall by facility
+
+build_coordinate_frame <- function(df,my_spdf){
+  coordinate_frame <- my_spdf
+  coordinate_frame$ZCTA5CE10 <- as.numeric(as.character(coordinate_frame$ZCTA5CE10))
+  coordinate_frame$INTPTLAT10 <- as.numeric(as.character(coordinate_frame$INTPTLAT10))
+  coordinate_frame$INTPTLON10 <- as.numeric(as.character(coordinate_frame$INTPTLON10))
+  
+  df <- zip_to_facilitySummary(df)
+  df$zip <- as.numeric(as.character(df$zip))
+  
+  coordinate_frame <- merge(df,coordinate_frame, by.x="zip", by.y="ZCTA5CE10")
+  
+  return(coordinate_frame)
+} #NOT USED
+
+zip_to_facilitySummary <- function(){
+  
+  df_ZipToFac <- data.frame(facility = unique(df_systemInf2$`Facility at Diagnosis`),
+                            zip = rep(NA,length(unique(df_systemInf2$`Facility at Diagnosis`))))
+  df_ZipToFac$zip[df_ZipToFac$facility == "Alexandria Staging Facility"] <- "71303"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Eloy Federal Contract Facility Center"] <- "85131"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Florence SPC"] <- "85132"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Montgomery Processing Center"] <- "77301"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Florence Staging Facility"] <- "85128" #85128 is nearby
+  df_ZipToFac$zip[df_ZipToFac$facility == "Port Isabel SPC"] <- "78566"
+  df_ZipToFac$zip[df_ZipToFac$facility == "South Texas Family Residential Center"] <- "78017"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Elizabeth Contract Detention Facility"] <- "07201"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Central Louisiana ICE Processing Center"] <- "70576"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Houston Contract Detention Facility"] <- "77032"
+  df_ZipToFac$zip[df_ZipToFac$facility == "El Paso SPC"] <- "79925"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Caroline Detention Facility"] <- "22427"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Krome North SPC"] <- "33194"
+  df_ZipToFac$zip[df_ZipToFac$facility == "T Don Hutto Detention Center"] <- "76574"
+  df_ZipToFac$zip[df_ZipToFac$facility == "South Texas ICE Processing Center"] <- "78061"
+  df_ZipToFac$zip[df_ZipToFac$facility == "NW ICE Processing Ctr"] <- "98421"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Varick Street SPC"] <- NA
+  df_ZipToFac$zip[df_ZipToFac$facility == "New York City Hold Room"] <- NA
+  df_ZipToFac$zip[df_ZipToFac$facility == "Buffalo SPC"] <- "14020"
+  df_ZipToFac$zip[df_ZipToFac$facility == "Folkston Annex IPC"] <- "31537"
+ 
+  #df_summary <- spatialSummaryStats(df)
+  
+  #df_return <- merge(df_summary,df_ZipToFac, by.x = "facility", by.y = "facility")
+  
+  return(df_ZipToFac)
+}
+
+spatialSummaryStats <- function(df){
+    df_summary <- data.frame(facility = unique(df$`Facility at Diagnosis`))
+    mean_all <- df %>% group_by(`Facility at Diagnosis`) %>% summarise(incRate_meanTotal = mean(incRate, na.rm = TRUE))
+    mean_2019 <- df[df$DxDate >= "2019-01-01" & df$DxDate < "2020-01-01",] %>% group_by(`Facility at Diagnosis`) %>%
+      summarise(incRate_mean2019 = mean(incRate, na.rm = TRUE))
+    mean_2020 <- df[df$DxDate >= "2020-01-01" & df$DxDate < "2021-01-01",] %>% group_by(`Facility at Diagnosis`) %>%
+      summarise(incRate_mean2020 = mean(incRate, na.rm = TRUE))
+    mean_2021 <- df[df$DxDate >= "2021-01-01" & df$DxDate < "2022-01-01",] %>% group_by(`Facility at Diagnosis`) %>%
+      summarise(incRate_mean2021 = mean(incRate, na.rm = TRUE))
+    mean_2022 <- df[df$DxDate >= "2022-01-01" & df$DxDate < "2023-01-01",] %>% group_by(`Facility at Diagnosis`) %>%
+      summarise(incRate_mean2022 = mean(incRate, na.rm = TRUE))
+    mean_2023 <- df[df$DxDate >= "2023-01-01" & df$DxDate < "2024-01-01",] %>% group_by(`Facility at Diagnosis`) %>%
+      summarise(incRate_mean2023 = mean(incRate, na.rm = TRUE))
+    total_count <- df %>% group_by(`Facility at Diagnosis`) %>% summarise(totalCases = sum(count, na.rm = TRUE))
+    
+    colnames(mean_all)[1] <- "facility"
+    colnames(mean_2019)[1] <- "facility"
+    colnames(mean_2020)[1] <- "facility"
+    colnames(mean_2019)[1] <- "facility"
+    colnames(mean_2021)[1] <- "facility"
+    colnames(mean_2022)[1] <- "facility"
+    colnames(mean_2023)[1] <- "facility"
+    colnames(total_count)[1] <- "facility"
+    
+    df_summary <- merge(df_summary, mean_all, by = "facility")
+    df_summary <- merge(df_summary, mean_2019, by = "facility")
+    df_summary <- merge(df_summary, mean_2020, by = "facility")
+    df_summary <- merge(df_summary, mean_2021, by = "facility")
+    df_summary <- merge(df_summary, mean_2022, by = "facility")
+    df_summary <- merge(df_summary, mean_2023, by = "facility")
+    df_summary <- merge(df_summary, total_count, by = "facility")
+    
+    return(df_summary)
+  }
+
+df_geo <- zip_to_facilitySummary()
+df_geo <- df_geo[!is.na(df_geo$zip),]
+df_geo$zip_country <- paste(df_geo$zip, " United States",sep='')
+df_geo <- df_geo %>% tidygeocoder::geocode(zip_country, method = "osm")
+
+df_HepA_summary <- merge(df_geo,spatialSummaryStats(df_hepAggFac),
+                         by.x = "facility", by.y = "facility")
+geocoded_data_hepA <- merge(df_geo,df_hepAggFac, by.x = "facility", by.y = colnames(df_hepAggFac)[3])
+
+df_flu_summary <- merge(df_geo,spatialSummaryStats(df_fluAggFac),
+                         by.x = "facility", by.y = "facility")
+geocoded_data_flu <- merge(df_geo,df_fluAggFac, by.x = "facility", by.y = colnames(df_fluAggFac)[3])
+
+df_mumps_summary <- merge(df_geo,spatialSummaryStats(df_mumpsAggFac),
+                         by.x = "facility", by.y = "facility")
+geocoded_data_mumps <- merge(df_geo,df_mumpsAggFac, by.x = "facility", by.y = colnames(df_mumpsAggFac)[3])
+
+df_TB_summary <- merge(df_geo,spatialSummaryStats(df_TbAggFac_overall),
+                         by.x = "facility", by.y = "facility")
+geocoded_data_TB <- merge(df_geo,df_TbAggFac_overall, by.x = "facility", by.y = colnames(df_TbAggFac_overall)[3])
+
+df_HIV_summary <- merge(df_geo,spatialSummaryStats(df_HIVAggFac_overall),
+                         by.x = "facility", by.y = "facility")
+geocoded_data_HIV <- merge(df_geo,df_HIVAggFac_overall, by.x = "facility", by.y =colnames(df_HIVAggFac_overall)[3])
+
+
+# Load a USA map using ggplot2
+us_map <- map_data("state")  # Load base USA map data
+
+#USE SUMMARY DF
+geo_plots <- function(geocoded_data,us_map,disease){
+  mybreaks <- c(0.1,1,5,10,20,40,60,80,100) #Flu?
+  mybreaks <- c(0.1,1,2,4,5,10,20,40,60,80,100,120,140) #Mumps
+  mybreaks <- c(0.1,1,5,10,15,20,40,60,80,100,120,140) #Hepatitis A
+  
+  #TOTAL DIAGNOSTIC RATE
+  geocoded_dataPlot <- geocoded_data[geocoded_data$incRate_meanTotal > 0, ]
+  geocoded_dataPlot <- geocoded_dataPlot %>% arrange(desc(incRate_meanTotal))
+  png(paste("ice_",disease,"_totalDR.png"), units="in", width=12, height=8, res=450)
+  
+  plot <- ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_dataPlot, aes(x = long, y = lat, size = incRate_meanTotal,
+                                         alpha = 1, color = incRate_meanTotal)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    #scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"case rate (per 100,000 p-m) from 2019 through 2023")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 18, face="bold"), legend.text = element_text(size = 15)) +
+    scale_alpha_continuous(range = c(1, 1)) + guides(alpha = "none")
+  ggsave(paste("ice_",disease,"_totalDR.png"), plot, width = 12, height = 8, dpi = 450)
+  
+  postscript("Figure 4C.eps",family = "Times New Roman", width = 12, height = 8,
+             horizontal = FALSE, onefile = FALSE, paper = "special")
+  print(plot)
+  dev.off()
+  
+  
+  #DIAGNOSTIC RATE 2019-2020
+  png(paste("ice_",disease,"_2019_2020_DR.png"), units="in", width=12, height=8, res=450)
+  ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_data, aes(x = long, y = lat, size = incRate_mean2019,
+                                         alpha = incRate_mean2019, color = incRate_mean2019)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"Case rate (per 100,000 p-m) from 2019 to 2020")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 15, face="bold"), legend.text = element_text(size = 13))
+  dev.off()
+  
+  #DIAGNOSTIC RATE 2020-2021
+  png(paste("ice_",disease,"_2020_2021_DR.png"), units="in", width=12, height=8, res=450)
+  
+  
+  ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_data, aes(x = long, y = lat, size = incRate_mean2020,
+                                         alpha = incRate_mean2020, color = incRate_mean2020)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"Case rate (per 100,000 p-m) from 2020 to 2021")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 15, face="bold"), legend.text = element_text(size = 13))
+  dev.off()
+  
+  #DIAGNOSTIC RATE 2021-2022
+  png(paste("ice_",disease,"_2021_2022_DR.png"), units="in", width=12, height=8, res=450)
+  ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_data, aes(x = long, y = lat, size = incRate_mean2021,
+                                         alpha = incRate_mean2021, color = incRate_mean2021)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"Case rate (per 100,000 p-m) from 2021 to 2022")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 15, face="bold"), legend.text = element_text(size = 13))
+  dev.off()
+  
+  #DIAGNOSTIC RATE 2022-2023
+  png(paste("ice_",disease,"_2022_2023_DR.png"), units="in", width=12, height=8, res=450)
+  ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_data, aes(x = long, y = lat, size = incRate_mean2022,
+                                         alpha = incRate_mean2022, color = incRate_mean2022)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"Case rate (per 100,000 p-m) from 2022 to 2023")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 15, face="bold"), legend.text = element_text(size = 13))
+  dev.off()
+
+  #DIAGNOSTIC RATE 2023
+  png(paste("ice_",disease,"_2023_DR.png"), units="in", width=12, height=8, res=450)
+  ggplot() +
+    geom_polygon(data = us_map, aes(x = long, y = lat, group = group), 
+                 fill = "lightgray", color = "white") + 
+    geom_point(data = geocoded_data, aes(x = long, y = lat, size = incRate_mean2023,
+                                         alpha = incRate_mean2023, color = incRate_mean2023)) +
+    scale_size_continuous(name="Case rate (100k p-m)", range=c(5,20), breaks=mybreaks) +
+    scale_alpha_continuous(name="Case rate (100k p-m)", trans="log", range=c(0.4,0.6), breaks=mybreaks) +
+    scale_color_viridis(option="plasma", trans="log", breaks=mybreaks, name="Case rate (100k p-m)") +
+    theme_void() + coord_map() + guides( colour = guide_legend()) +
+    theme(text=element_text(family="Times New Roman")) +
+    labs(title = paste(disease ,"Case rate (per 100,000 p-m) from 2023 to study end")) +
+    theme(plot.title = element_text(size=20, face="bold",hjust = 0.5, vjust= 0),
+          legend.title = element_text(size = 15, face="bold"), legend.text = element_text(size = 13))
+  dev.off()
+  
+}
+
+#geo_plots(df_HepA_summary,us_map,"Hepatitis A")
+
+#SPATIAL ANALYSES
+geocoded_summary <- df_flu_summary
+data_sf <- st_as_sf(geocoded_summary, coords = c("long", "lat"), crs = 4326)
+data_sf <- st_transform(data_sf, crs = 32615)  # Adjust CRS as per your location
+coords <- st_coordinates(data_sf)
+knn <- knearneigh(coords, k = 5)  # Adjust k as necessary
+neighbors <- knn2nb(knn)
+weights <- nb2listw(neighbors, style = "W", zero.policy = TRUE)
+moran_global <- moran.test(data_sf$incRate_meanTotal, listw = weights, zero.policy = TRUE)
+print(moran_global)
+
+data_sf <- df_mumps_summary
+presentvalues <- !is.na(data_sf$incRate_meanTotal)
+local_moran <- localmoran(data_sf$incRate_meanTotal[presentvalues],
+                          listw = subset(weights, subset = presentvalues), zero.policy = TRUE)
+data_sf$lisa[presentvalues] <- local_moran[, 1]  # Local Moran's I statistic
+data_sf$p_value[presentvalues] <- local_moran[, 5]  # p-value
+data_sf$hotspot[presentvalues] <- ifelse(data_sf$lisa[presentvalues] > 0 & data_sf$p_value[presentvalues] < 0.1,
+                                         "Hotspot", "Not Significant")
+data_sf$hotspot[!presentvalues] <- "Not Significant"
+data_sf
+
+tmap_mode("view")
+tm_localMoranI <- tm_shape(data_sf) +
+  tm_dots(col = "hotspot", palette = c("red", "gray"), title = "Hotspot") +
+  tm_layout(title = paste(disease," Hotspot analysis for 2019 to 2023"))
+tm_localMoranI
+
+```
+
+```{r Covid analysis}
+covid_df_split <- function(df){
+  preCovid_date <- "2020-03-01"
+  postCovid_date <- "2023-05-01"
+  df_preCovid <- df[df$DxDate <= preCovid_date,]
+  df_Covid <- df[df$DxDate > preCovid_date & df$DxDate < postCovid_date,]
+  df_postCovid <- df[df$DxDate >= postCovid_date,]
+  return(list(df_preCovid,df_Covid,df_postCovid))
+}
+
+hepA_covidListFac <- covid_df_split(df_hepAggFac)
+hepA_preCovid <- hepA_covidListFac[[1]]
+hepA_Covid <- hepA_covidListFac[[2]]
+hepA_postCovid <- hepA_covidListFac[[3]]
+
+
+
+```
